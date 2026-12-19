@@ -14,7 +14,7 @@ Hosted databases are PostgreSQL. SQLite is supported for local development and f
 | `catalog` | Categories, stable products, unified primary/alternate identifiers, locations | One unit per product; no variants, suppliers, bulk edit, or barcode workflows |
 | `inventory` | Per-location balance projection, transaction header, append-only signed movements, reservations, stocktakes and threshold-based reorder rules | Receive, issue, adjust, transfer, guided single-location bulk-entry counts, ledger reconciliation, and live advisory replenishment; no camera/barcode scan flow, returns, notifications, or background processing |
 | `imports` | Staged product/opening-stock preview, validation, commit, tenant export | CSV/XLSX with a fixed header/synonym map, not configurable column mapping; max 5 MB/500 rows |
-| `commerce` | Tenant-scoped customer/supplier records, quotes, sales orders, purchase orders, reservations, goods receipts, and a live operations report | Customer and supplier soft-archive CRUD; forms support up to five distinct product lines; purchase-order prices, invoices, payments, tax, currency, or returns are absent; order values are not invoiced revenue |
+| `commerce` | Tenant-scoped customer/supplier records, quotes, sales orders, purchase orders, reservations, goods receipts, inspected customer returns, and a live operations report | Customer and supplier soft-archive CRUD; forms support up to five distinct sales/purchase lines; purchase-order prices, invoices, payments, tax, currency, supplier returns, and refunds are absent; order values are not invoiced revenue |
 
 An initial live operations report exists inside commerce; accounting-grade reporting, subscriptions, integrations, returns, and operational/hosting modules are not yet present. Sales and purchasing are at an early functional-slice stage, not production-ready.
 
@@ -37,6 +37,10 @@ erDiagram
   STOCK_LOCATION ||--o{ STOCK_RESERVATION : reserved_at
   QUOTE ||--o| SALES_ORDER : converts_to
   PURCHASE_ORDER ||--o{ GOODS_RECEIPT : receives
+  SALES_ORDER ||--o{ SALES_RETURN : returned_from
+  SALES_RETURN ||--|{ SALES_RETURN_LINE : records
+  SALES_ORDER_LINE ||--o{ SALES_RETURN_LINE : returned
+  SALES_RETURN_LINE }o--o| STOCK_TRANSACTION : restocks_via
   ORGANIZATION ||--o{ STOCK_TRANSACTION : owns
   USER ||--o{ STOCK_TRANSACTION : records
   STOCK_TRANSACTION ||--|{ STOCK_MOVEMENT : contains
@@ -76,6 +80,7 @@ erDiagram
 | `/commerce/suppliers/` and `/commerce/suppliers/new/` | Browse/create/edit/archive/restore suppliers | Read for active members; writes owner/admin/manager |
 | `/commerce/quotes/` | Browse, create, accept and convert quotes to orders | Read active members; changes owner/admin/manager; quotes never reserve stock until conversion |
 | `GET /commerce/reports/` | Review current stock by location, recent movements, quote counts, sales order values by current status and approved inbound quantities | Any active member; organization-scoped; date windows limited to 7, 30 or 90 days; no accounting, tax, cost, or currency claims |
+| `/commerce/returns/`, `/commerce/returns/new/`, `/commerce/returns/<id>/` | Record physical returns against dispatched order lines; manager inspects and selects the resellable quantity to put back into stock | Active stock operators may record; owner/admin/manager may approve or reject; tenant-scoped; pending goods never affect available stock; restock uses an idempotent ledger receive; refunds/credit notes are not implemented |
 | `/commerce/orders/` | Create/order history/detail, dispatch and cancel | Read active members; create/cancel owner/admin/manager; staff may dispatch; inventory ledger records dispatch |
 | `/commerce/purchases/` | Create draft PO, approve and receive lines | Read active members; create/approve owner/admin/manager; staff may receive only approved PO lines; receipt records inventory receipt |
 

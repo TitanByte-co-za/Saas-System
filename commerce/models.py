@@ -98,3 +98,36 @@ class GoodsReceiptLine(models.Model):
     receipt=models.ForeignKey(GoodsReceipt,on_delete=models.CASCADE,related_name="lines")
     purchase_order_line=models.ForeignKey(PurchaseOrderLine,on_delete=models.PROTECT)
     quantity=models.DecimalField(max_digits=18,decimal_places=3)
+
+class SalesReturn(models.Model):
+    class Status(models.TextChoices):
+        PENDING="pending","Pending inspection"
+        ACCEPTED="accepted","Reviewed"
+        REJECTED="rejected","Rejected"
+    organization=models.ForeignKey(Organization,on_delete=models.CASCADE,related_name="sales_returns")
+    order=models.ForeignKey(SalesOrder,on_delete=models.PROTECT,related_name="returns")
+    idempotency_key=models.UUIDField()
+    request_fingerprint=models.CharField(max_length=64)
+    reason=models.CharField(max_length=240)
+    status=models.CharField(max_length=12,choices=Status.choices,default=Status.PENDING)
+    created_by=models.ForeignKey(settings.AUTH_USER_MODEL,on_delete=models.PROTECT,related_name="sales_returns_created")
+    reviewed_by=models.ForeignKey(settings.AUTH_USER_MODEL,on_delete=models.PROTECT,null=True,blank=True,related_name="sales_returns_reviewed")
+    created_at=models.DateTimeField(auto_now_add=True)
+    reviewed_at=models.DateTimeField(null=True,blank=True)
+    class Meta:
+        ordering=("-created_at",)
+        constraints=[models.UniqueConstraint(fields=("organization","idempotency_key"),name="unique_sales_return_request_per_org")]
+
+class SalesReturnLine(models.Model):
+    sales_return=models.ForeignKey(SalesReturn,on_delete=models.CASCADE,related_name="lines")
+    order_line=models.ForeignKey(SalesOrderLine,on_delete=models.PROTECT,related_name="return_lines")
+    quantity=models.DecimalField(max_digits=18,decimal_places=3)
+    restock_quantity=models.DecimalField(max_digits=18,decimal_places=3,default=0)
+    stock_transaction=models.ForeignKey("inventory.StockTransaction",on_delete=models.PROTECT,null=True,blank=True,related_name="sales_return_lines")
+    class Meta:
+        constraints=[
+            models.UniqueConstraint(fields=("sales_return","order_line"),name="unique_sales_return_order_line"),
+            models.CheckConstraint(condition=models.Q(quantity__gt=0),name="sales_return_quantity_positive"),
+            models.CheckConstraint(condition=models.Q(restock_quantity__gte=0),name="sales_return_restock_nonnegative"),
+            models.CheckConstraint(condition=models.Q(restock_quantity__lte=models.F("quantity")),name="sales_return_restock_within_quantity"),
+        ]

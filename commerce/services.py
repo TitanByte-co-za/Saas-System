@@ -2,12 +2,13 @@ from decimal import Decimal, InvalidOperation
 import hashlib, json, uuid
 from django.db import transaction
 from django.db.models import Sum, F
-from accounts.models import Membership
+from django.utils import timezone
+from accounts.models import Membership, Organization
 from accounts.services import STOCK_ROLES
 from catalog.models import Product
 from inventory.models import StockBalance, StockReservation, StockTransaction
 from inventory.services import apply_stock_transaction, InsufficientStock
-from .models import Party, Quote, QuoteLine, SalesOrder, SalesOrderLine, PurchaseOrder, DispatchRequest, PurchaseOrderLine, GoodsReceipt, GoodsReceiptLine
+from .models import Party, Quote, QuoteLine, SalesOrder, SalesOrderLine, PurchaseOrder, DispatchRequest, PurchaseOrderLine, GoodsReceipt, GoodsReceiptLine, SalesReturn, SalesReturnLine
 
 class CommerceError(Exception):
     pass
@@ -177,3 +178,79 @@ def receive_purchase_order(*,organization,actor,order,idempotency_key,quantities
     if not PurchaseOrderLine.objects.filter(order=order).exclude(quantity_received__gte=F("quantity")).exists():
         order.status=PurchaseOrder.Status.RECEIVED; order.save(update_fields=["status"])
     return receipt,True
+
+_RETURN_NAMESPACE=uuid.UUID("deab7af8-0260-4bf2-b6fc-5e63c705694d")
+
+@transaction.atomic
+def create_sales_return(*,organization,actor,order_id,order_line_id,quantity,reason,idempotency_key):
+    _authorize(organization,actor,roles=STOCK_ROLES)
+    try:
+        order_id=int(order_id); order_line_id=int(order_line_id)
+    except (TypeError,ValueError,OverflowError) as error:
+        raise CommerceError("Sales order or line is invalid.") from error
+    if order_id<=0 or order_line_id<=0 or not isinstance(reason,str) or not reason.strip() or not isinstance(idempotency_key,uuid.UUID):
+        raise CommerceError("A valid order, line, reason, and request key are required.")
+    q=_amount(quantity,scale=3,maximum=MAX_QUANTITY)
+    if q<=0: raise CommerceError("A return needs a positive quantity and a reason.")
+    fingerprint=hashlib.sha256(json.dumps([int(order_id),int(order_line_id),format(q,"f"),reason.strip()],separators=(",",":")).encode()).hexdigest()
+    Organization.objects.select_for_update().get(pk=organization.pk)
+    previous=SalesReturn.objects.filter(organization=organization,idempotency_key=idempotency_key).first()
+    if previous:
+        if previous.request_fingerprint!=fingerprint: raise CommerceError("Return request key was already used for different details.")
+        return previous,False
+    order=SalesOrder.objects.select_for_update().filter(organization=organization,pk=order_id).first()
+    if order is None: raise CommerceError("Sales order is unavailable.")
+    line=SalesOrderLine.objects.filter(order=order,pk=order_line_id).select_related("product").first()
+    if line is None: raise CommerceError("Return line is unavailable on this sales order.")
+    reservation=StockReservation.objects.filter(sales_order=order,product=line.product,location=order.location).first()
+    fulfilled=reservation.quantity_fulfilled if reservation else Decimal("0.000")
+    already_requested=SalesReturnLine.objects.filter(
+        order_line=line,
+        # Intake is recorded only after the goods physically arrive. Even a
+        # rejected inspection stays tied to the shipped allowance so the same
+        # units cannot be entered as a second return without a new shipment.
+        sales_return__status__in=(SalesReturn.Status.PENDING,SalesReturn.Status.ACCEPTED,SalesReturn.Status.REJECTED),
+    ).aggregate(total=Sum("quantity"))["total"] or Decimal("0.000")
+    if q+already_requested>fulfilled:
+        raise CommerceError("Return quantity exceeds the dispatched quantity not already returned or awaiting inspection.")
+    record=SalesReturn.objects.create(
+        organization=organization,order=order,idempotency_key=idempotency_key,
+        request_fingerprint=fingerprint,reason=reason.strip(),created_by=actor,
+    )
+    SalesReturnLine.objects.create(sales_return=record,order_line=line,quantity=q)
+    return record,True
+
+@transaction.atomic
+def approve_sales_return(*,organization,actor,return_id,restock_quantity):
+    _authorize(organization,actor)
+    record=SalesReturn.objects.select_for_update().filter(organization=organization,pk=return_id).first()
+    if record is None: raise CommerceError("Return is unavailable.")
+    if record.status!=SalesReturn.Status.PENDING: raise CommerceError("Only pending returns can be reviewed.")
+    line=record.lines.select_for_update().select_related("order_line__product","sales_return__order__location").get()
+    quantity=_amount(restock_quantity,scale=3,maximum=MAX_QUANTITY)
+    if quantity<0 or quantity>line.quantity: raise CommerceError("Restock quantity must be between zero and the returned quantity.")
+    if quantity:
+        stock_key=uuid.uuid5(_RETURN_NAMESPACE,f"{record.pk}:{line.pk}")
+        tx,_=apply_stock_transaction(
+            organization=organization,actor=actor,product_id=line.order_line.product_id,
+            kind=StockTransaction.Kind.RECEIVE,
+            changes=[(record.order.location,quantity)],
+            reason=f"Customer return #{record.pk} inspection",
+            idempotency_key=stock_key,
+        )
+        line.stock_transaction=tx
+    line.restock_quantity=quantity
+    line.save(update_fields=("restock_quantity","stock_transaction"))
+    record.status=SalesReturn.Status.ACCEPTED; record.reviewed_by=actor; record.reviewed_at=timezone.now()
+    record.save(update_fields=("status","reviewed_by","reviewed_at"))
+    return record
+
+@transaction.atomic
+def reject_sales_return(*,organization,actor,return_id):
+    _authorize(organization,actor)
+    record=SalesReturn.objects.select_for_update().filter(organization=organization,pk=return_id).first()
+    if record is None: raise CommerceError("Return is unavailable.")
+    if record.status!=SalesReturn.Status.PENDING: raise CommerceError("Only pending returns can be rejected.")
+    record.status=SalesReturn.Status.REJECTED; record.reviewed_by=actor; record.reviewed_at=timezone.now()
+    record.save(update_fields=("status","reviewed_by","reviewed_at"))
+    return record

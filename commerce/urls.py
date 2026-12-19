@@ -4,6 +4,9 @@ from .models import Party
 
 urlpatterns = [
  path("reports/",views.operations_report,name="operations_report"),
+ path("returns/",views.sales_return_list,name="sales_return_list"),
+ path("returns/new/",views.sales_return_create,name="sales_return_create"),
+ path("returns/<int:return_id>/",views.sales_return_detail,name="sales_return_detail"),
  path("customers/",views.party_list,{"kind":Party.Kind.CUSTOMER},name="customer_list"),
  path("customers/new/",views.party_create,{"kind":Party.Kind.CUSTOMER},name="customer_create"),
  path("customers/<int:party_id>/edit/",views.party_edit,{"kind":Party.Kind.CUSTOMER},name="customer_edit"),

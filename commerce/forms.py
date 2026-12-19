@@ -1,6 +1,7 @@
 import uuid
 from decimal import Decimal, InvalidOperation
 from django import forms
+from django.db.models import F
 from catalog.models import Product, StockLocation
 from .models import Party, SalesOrder, SalesOrderLine
 
@@ -154,3 +155,34 @@ def _decimal(raw,*,max_places,positive):
     if not value.is_finite() or (value<=0 if positive else value<0) or value.as_tuple().exponent < -max_places or value>maximum:
         raise forms.ValidationError("Enter a valid positive amount with no excess decimal places.")
     return value
+
+class SalesReturnForm(forms.Form):
+    order=forms.ModelChoiceField(queryset=SalesOrder.objects.none())
+    order_line=forms.ModelChoiceField(queryset=SalesOrderLine.objects.none(),label="Dispatched product")
+    quantity=forms.CharField(max_length=24)
+    reason=forms.CharField(max_length=240)
+    idempotency_key=forms.UUIDField(widget=forms.HiddenInput)
+    def __init__(self,*args,organization,**kwargs):
+        super().__init__(*args,**kwargs)
+        self.fields["order"].queryset=SalesOrder.objects.filter(organization=organization,stock_reservations__quantity_fulfilled__gt=0).distinct()
+        self.fields["order_line"].queryset=SalesOrderLine.objects.none()
+        selected=(self.data.get("order") if self.is_bound else self.initial.get("order"))
+        if selected:
+            self.fields["order_line"].queryset=SalesOrderLine.objects.filter(order__organization=organization,order_id=selected,order__stock_reservations__quantity_fulfilled__gt=0,order__stock_reservations__product_id=F("product_id")).distinct().select_related("product")
+            self.fields["order_line"].label_from_instance=lambda line: f"{line.product.name} — ordered {line.quantity}"
+        if not self.is_bound:
+            self.initial["idempotency_key"]=uuid.uuid4()
+    def clean_quantity(self):
+        return _decimal(self.cleaned_data["quantity"],max_places=3,positive=True)
+    def clean(self):
+        cleaned=super().clean()
+        order=cleaned.get("order"); line=cleaned.get("order_line")
+        if order and line and line.order_id!=order.pk:
+            self.add_error("order_line","Choose a dispatched product from this order.")
+        return cleaned
+
+class SalesReturnReviewForm(forms.Form):
+    restock_quantity=forms.CharField(max_length=24,help_text="Enter the inspected quantity fit to return to sellable stock. Enter zero for damaged or non-resellable goods.")
+    def clean_restock_quantity(self):
+        value=_decimal(self.cleaned_data["restock_quantity"],max_places=3,positive=False)
+        return value

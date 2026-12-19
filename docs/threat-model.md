@@ -38,6 +38,7 @@ Organization membership and credentials; catalog and alternate identifiers; stoc
 | Concurrent order reservations oversell stock | Lock organization/product/location balance row before checking reservations; PostgreSQL race test required |
 | Forged quote, order, dispatch or receipt IDs | Scope every view/service lookup by active organization; current commerce browser paths receive service-level tenant tests |
 | Duplicate quote conversion, dispatch or PO receipt | Unique per-tenant source quote/request key plus transaction fingerprint; replay tests |
+| Over-return or returned goods silently inflate sellable stock | Cap physical returns against actually fulfilled reservation quantity, reserve pending/already reviewed quantities, serialize return requests, keep pending/rejected goods out of balances, and manager-restock only inspected resale quantity through the idempotent ledger |
 | Duplicate/ambiguous codes | Tenant-scoped constraints, primary and alias conflict checks; explicit review for ambiguity |
 | Forged tenant/actor fields | Ignore client-supplied tenant/actor; derive from request membership and user |
 | Cross-tenant supplier, product, location or reorder rule | Scope forms and records to active organization; validate in commerce services; enforce unique tenant/product/location reorder rule; never trust IDs in GET prefill |

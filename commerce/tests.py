@@ -1,7 +1,7 @@
 import uuid
 from decimal import Decimal
 from django.contrib.auth.models import User
-from django.test import TestCase, TransactionTestCase, skipUnlessDBFeature
+from django.test import Client, TestCase, TransactionTestCase, skipUnlessDBFeature
 from django.urls import reverse
 from django.db import connections, IntegrityError, transaction
 from concurrent.futures import ThreadPoolExecutor
@@ -11,9 +11,10 @@ from catalog.models import Category, Product, StockLocation
 from catalog.services import create_product
 from inventory.models import StockBalance, StockMovement, StockReservation
 from inventory.services import InsufficientStock, apply_stock_transaction
-from .models import Party, PurchaseOrder, PurchaseOrderLine, Quote, SalesOrder
+from .models import Party, PurchaseOrder, PurchaseOrderLine, Quote, SalesOrder, SalesReturn
 from .services import (CommerceError, approve_purchase_order, cancel_order, create_order,
-                       dispatch_order, receive_purchase_order, create_quote, accept_quote, convert_quote_to_order)
+                       dispatch_order, receive_purchase_order, create_quote, accept_quote, convert_quote_to_order,
+                       create_sales_return, approve_sales_return, reject_sales_return)
 from .reporting import operational_report
 
 class CommerceWorkflowTests(TestCase):
@@ -103,6 +104,65 @@ class CommerceWorkflowTests(TestCase):
         self.assertEqual(response.context["order_count"],1)
         self.assertEqual(self.client.get(reverse("operations_report"),{"days":"999"}).context["days"],30)
         self.assertEqual(self.client.get(reverse("operations_report"),{"days":"abc"}).context["days"],30)
+
+    def test_partial_return_is_capped_by_dispatched_quantity_and_only_inspected_stock_reenters(self):
+        order=self.order(5); line=order.lines.get(); dispatch_key=uuid.uuid4()
+        dispatch_order(organization=self.org,actor=self.user,order=order,idempotency_key=dispatch_key,quantities={line.pk:"2"})
+        key=uuid.uuid4()
+        record,created=create_sales_return(organization=self.org,actor=self.user,order_id=order.pk,order_line_id=line.pk,quantity="2",reason="Customer returned two",idempotency_key=key)
+        self.assertTrue(created)
+        replay,replayed=create_sales_return(organization=self.org,actor=self.user,order_id=order.pk,order_line_id=line.pk,quantity="2",reason="Customer returned two",idempotency_key=key)
+        self.assertFalse(replayed); self.assertEqual(record.pk,replay.pk)
+        self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,Decimal("8.000"))
+        with self.assertRaises(CommerceError):
+            create_sales_return(organization=self.org,actor=self.user,order_id=order.pk,order_line_id=line.pk,quantity="0.001",reason="Over cap",idempotency_key=uuid.uuid4())
+        reviewed=approve_sales_return(organization=self.org,actor=self.user,return_id=record.pk,restock_quantity="1.5")
+        self.assertEqual(reviewed.status,SalesReturn.Status.ACCEPTED)
+        self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,Decimal("9.500"))
+        line_record=record.lines.get()
+        self.assertEqual(line_record.restock_quantity,Decimal("1.500"))
+        self.assertIsNotNone(line_record.stock_transaction_id)
+        with self.assertRaises(CommerceError):
+            approve_sales_return(organization=self.org,actor=self.user,return_id=record.pk,restock_quantity="1.5")
+
+    def test_pending_and_rejected_returns_continue_to_reserve_dispatched_allowance(self):
+        order=self.order(5); order_line=order.lines.get()
+        dispatch_order(organization=self.org,actor=self.user,order=order,idempotency_key=uuid.uuid4(),quantities={order_line.pk:"2"})
+        pending,_=create_sales_return(organization=self.org,actor=self.user,order_id=order.pk,order_line_id=order_line.pk,quantity="2",reason="Inspection",idempotency_key=uuid.uuid4())
+        with self.assertRaises(CommerceError):
+            create_sales_return(organization=self.org,actor=self.user,order_id=order.pk,order_line_id=order_line.pk,quantity="0.1",reason="Too much",idempotency_key=uuid.uuid4())
+        reject_sales_return(organization=self.org,actor=self.user,return_id=pending.pk)
+        with self.assertRaises(CommerceError):
+            create_sales_return(organization=self.org,actor=self.user,order_id=order.pk,order_line_id=order_line.pk,quantity="0.001",reason="Duplicate physical goods",idempotency_key=uuid.uuid4())
+        self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,Decimal("8.000"))
+
+    def test_return_form_only_offers_lines_that_have_actually_shipped(self):
+        from .forms import SalesReturnForm
+        second=create_product(organization=self.org,actor=self.user,category=self.product.category,name="Second item")
+        apply_stock_transaction(organization=self.org,actor=self.user,product_id=second.pk,kind="receive",changes=[(self.location,Decimal("2"))],reason="Opening",idempotency_key=uuid.uuid4())
+        order=create_order(organization=self.org,actor=self.user,customer=self.customer,location=self.location,lines=[(self.product.pk,"2","1.00"),(second.pk,"2","1.00")])
+        first,undispatched=order.lines.order_by("pk")
+        dispatch_order(organization=self.org,actor=self.user,order=order,idempotency_key=uuid.uuid4(),quantities={first.pk:"1"})
+        form=SalesReturnForm(organization=self.org,initial={"order":order.pk})
+        self.assertEqual(list(form.fields["order_line"].queryset.values_list("pk",flat=True)),[first.pk])
+
+    def test_return_views_complete_customer_flow_and_scope_tenant(self):
+        order=self.order(2); line=order.lines.get()
+        dispatch_order(organization=self.org,actor=self.user,order=order,idempotency_key=uuid.uuid4(),quantities={line.pk:"1"})
+        self.client.force_login(self.user)
+        response=self.client.post(reverse("sales_return_create"),{"order":order.pk,"order_line":line.pk,"quantity":"1","reason":"Wrong item","idempotency_key":str(uuid.uuid4())})
+        self.assertEqual(response.status_code,302)
+        record=SalesReturn.objects.get()
+        self.assertEqual(self.client.get(reverse("sales_return_detail",args=[record.pk])).status_code,200)
+        response=self.client.post(reverse("sales_return_detail",args=[record.pk]),{"action":"approve","restock_quantity":"0.5"})
+        self.assertEqual(response.status_code,302)
+        self.assertEqual(SalesReturn.objects.get().status,SalesReturn.Status.ACCEPTED)
+        other=Organization.objects.create(name="Other returns")
+        other_user=User.objects.create_user(username="returns-other",password="test-pass-12345")
+        Membership.objects.create(user=other_user,organization=other,role=Membership.Role.OWNER)
+        foreign=Client()
+        foreign.force_login(other_user)
+        self.assertEqual(foreign.get(reverse("sales_return_detail",args=[record.pk])).status_code,404)
 
     def test_cross_tenant_customer_and_member_are_denied(self):
         foreign=Party.objects.create(organization=Organization.objects.create(name="Foreign"),kind=Party.Kind.CUSTOMER,name="Foreign")
@@ -280,3 +340,43 @@ class CommerceConcurrencyTests(TransactionTestCase):
         with ThreadPoolExecutor(max_workers=2) as pool: outcomes=list(pool.map(reserve,range(2)))
         self.assertEqual(outcomes.count(True),1)
         self.assertEqual(sum(StockReservation.objects.values_list("quantity_reserved",flat=True)),Decimal("4.000"))
+
+    def test_concurrent_return_requests_cannot_exceed_dispatched_quantity(self):
+        order=create_order(organization=self.org,actor=self.user,customer=self.customer,location=self.location,lines=[(self.product.pk,"4","1.00")])
+        line=order.lines.get()
+        dispatch_order(organization=self.org,actor=self.user,order=order,idempotency_key=uuid.uuid4(),quantities={line.pk:"2"})
+        barrier=Barrier(2)
+        def request_return(_):
+            try:
+                barrier.wait(timeout=10)
+                create_sales_return(organization=self.org,actor=self.user,order_id=order.pk,order_line_id=line.pk,quantity="1.5",reason="Parallel return",idempotency_key=uuid.uuid4())
+                return True
+            except CommerceError:
+                return False
+            finally:
+                connections.close_all()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes=list(pool.map(request_return,range(2)))
+        self.assertEqual(outcomes.count(True),1)
+        self.assertEqual(SalesReturn.objects.filter(organization=self.org,status=SalesReturn.Status.PENDING).count(),1)
+
+    def test_concurrent_return_approval_restocks_once(self):
+        order=create_order(organization=self.org,actor=self.user,customer=self.customer,location=self.location,lines=[(self.product.pk,"4","1.00")])
+        line=order.lines.get()
+        dispatch_order(organization=self.org,actor=self.user,order=order,idempotency_key=uuid.uuid4(),quantities={line.pk:"2"})
+        record,_=create_sales_return(organization=self.org,actor=self.user,order_id=order.pk,order_line_id=line.pk,quantity="2",reason="Parallel inspection",idempotency_key=uuid.uuid4())
+        barrier=Barrier(2)
+        def approve(_):
+            try:
+                barrier.wait(timeout=10)
+                approve_sales_return(organization=self.org,actor=self.user,return_id=record.pk,restock_quantity="2")
+                return True
+            except CommerceError:
+                return False
+            finally:
+                connections.close_all()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes=list(pool.map(approve,range(2)))
+        self.assertEqual(outcomes.count(True),1)
+        self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,Decimal("5.000"))
+        self.assertEqual(StockMovement.objects.filter(kind="receive",transaction__reason=f"Customer return #{record.pk} inspection").count(),1)

@@ -220,3 +220,49 @@ def operations_report(request):
     days_raw=request.GET.get("days","30")
     days=int(days_raw) if days_raw in ("7","30","90") else 30
     return render(request,"commerce/operations_report.html",operational_report(request.membership.organization,days))
+
+@membership_required()
+def sales_return_list(request):
+    from .models import SalesReturn
+    rows=SalesReturn.objects.filter(organization=request.membership.organization).select_related("order__customer","created_by","reviewed_by")[:100]
+    return render(request,"commerce/sales_return_list.html",{"returns":rows})
+
+@membership_required(STOCK_ROLES)
+@require_http_methods(["GET","POST"])
+def sales_return_create(request):
+    from .forms import SalesReturnForm
+    from .services import create_sales_return
+    org=request.membership.organization
+    initial={"order":request.GET.get("order")} if request.GET.get("order") else None
+    form=SalesReturnForm(request.POST or None,organization=org,initial=initial)
+    if request.method=="POST" and form.is_valid():
+        data=form.cleaned_data
+        try:
+            record,created=create_sales_return(organization=org,actor=request.user,order_id=data["order"].pk,order_line_id=data["order_line"].pk,quantity=data["quantity"],reason=data["reason"],idempotency_key=data["idempotency_key"])
+        except CommerceError as exc:
+            form.add_error(None,str(exc))
+        else:
+            messages.success(request,"Return recorded for inspection." if created else "This return request was already recorded.")
+            return redirect("sales_return_detail",return_id=record.pk)
+    return render(request,"commerce/sales_return_form.html",{"form":form})
+
+@membership_required()
+@require_http_methods(["GET","POST"])
+def sales_return_detail(request,return_id):
+    from .forms import SalesReturnReviewForm
+    from .models import SalesReturn
+    from .services import approve_sales_return, reject_sales_return
+    org=request.membership.organization
+    record=get_object_or_404(SalesReturn.objects.filter(organization=org).select_related("order__customer","order__location","created_by","reviewed_by").prefetch_related("lines__order_line__product","lines__stock_transaction"),pk=return_id)
+    can_review=request.membership.role in ("owner","admin","manager")
+    form=SalesReturnReviewForm(request.POST or None,initial={"restock_quantity":record.lines.first().quantity if record.lines.exists() else "0"})
+    if request.method=="POST" and request.POST.get("action")=="approve":
+        if form.is_valid():
+            try: approve_sales_return(organization=org,actor=request.user,return_id=record.pk,restock_quantity=form.cleaned_data["restock_quantity"])
+            except CommerceError as exc: form.add_error(None,str(exc))
+            else: messages.success(request,"Return inspection recorded. Only accepted resellable quantities were added to stock."); return redirect("sales_return_detail",return_id=record.pk)
+    elif request.method=="POST" and request.POST.get("action")=="reject":
+        try: reject_sales_return(organization=org,actor=request.user,return_id=record.pk)
+        except CommerceError as exc: messages.error(request,str(exc))
+        else: messages.success(request,"Return rejected. No stock was changed."); return redirect("sales_return_detail",return_id=record.pk)
+    return render(request,"commerce/sales_return_detail.html",{"sales_return":record,"line":record.lines.select_related("order_line__product","stock_transaction").first(),"form":form,"can_review":can_review})
