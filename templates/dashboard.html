@@ -1,0 +1,14 @@
+{% extends "base.html" %}{% block title %}Overview · StockSystem{% endblock %}{% block content %}
+<div class="page-heading"><div><p class="eyebrow">WORKSPACE</p><h1>Good to see you, {{ user.first_name|default:user.username }}</h1><p class="muted">A clear view of your stock operations.</p></div></div>
+{% if active_membership %}
+<section class="stats" aria-label="Workspace summary">
+  <article class="stat"><span>Active products</span><strong>{{ product_count }}</strong><a href="{% url 'product_list' %}">View products</a></article>
+  <article class="stat"><span>Stock locations</span><strong>{{ location_count }}</strong><a href="{% url 'location_list' %}">View locations</a></article>
+  <article class="stat"><span>Stock transactions</span><strong>{{ movement_count }}</strong><a href="{% url 'movement_list' %}">View activity</a></article>
+  <article class="stat"><span>Out of stock</span><strong>{{ low_stock_count }}</strong><a href="{% url 'product_list' %}">Review catalogue</a></article>
+  <article class="stat"><span>Replenishment suggestions</span><strong>{{ reorder_alert_count }}</strong><a href="{% url 'reorder_list' %}">Review reorder rules</a></article>
+</section>
+<section class="panel"><div class="section-heading"><div><h2>Get started</h2><p class="muted">Set up a simple catalogue and track its stock.</p></div></div><div class="actions"><a class="button" href="{% url 'category_create' %}">Add a category</a><a class="button secondary" href="{% url 'product_create' %}">Add a product</a><a class="button secondary" href="{% url 'location_create' %}">Add a location</a><a class="button secondary" href="{% url 'transaction_create' %}">Record stock</a></div></section>
+{% if organizations|length > 1 %}<section class="panel"><h2>Switch organization</h2><form method="post" action="{% url 'organization_switch' %}" class="inline-form">{% csrf_token %}<label for="organization_id">Organization</label><select name="organization_id" id="organization_id">{% for membership in organizations %}<option value="{{ membership.organization_id }}" {% if membership.organization_id == active_membership.organization_id %}selected{% endif %}>{{ membership.organization.name }}</option>{% endfor %}</select><button class="button secondary">Switch</button></form></section>{% endif %}
+{% else %}<section class="empty-state"><h1>Create your organization</h1><p>Start by setting up the workspace for your business.</p><a class="button" href="{% url 'organization_create' %}">Create organization</a></section>{% endif %}
+{% endblock %}

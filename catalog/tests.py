@@ -1,0 +1,110 @@
+from django.contrib.auth.models import User
+from django.db import IntegrityError, transaction
+from django.test import TestCase
+from django.urls import reverse
+from accounts.models import Membership, Organization
+from .codes import compressed_name
+from .models import Category, Product, ProductCode
+from .services import CodeConflict, create_product, search_products
+
+class CatalogTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username="owner", password="test-pass-12345")
+        self.organization = Organization.objects.create(name="Alpha")
+        Membership.objects.create(user=self.user, organization=self.organization, role=Membership.Role.OWNER)
+        self.category = Category.objects.create(organization=self.organization, name="Filters", code_prefix="FIL")
+
+    def test_default_code_uses_category_product_initials_and_collision_suffix(self):
+        first = create_product(organization=self.organization, actor=self.user, category=self.category, name="Oil Filter")
+        second = create_product(organization=self.organization, actor=self.user, category=self.category, name="Oil Filter")
+        self.assertEqual(first.primary_code, "FILOF01")
+        self.assertEqual(second.primary_code, "FILOF02")
+        self.assertEqual(compressed_name("10mm Drill Bit"), "10MMDB")
+
+    def test_category_names_are_unique_case_insensitively(self):
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                Category.objects.create(organization=self.organization, name="filters", code_prefix="FLT")
+
+    def test_existing_code_is_preserved_and_alias_search_resolves_same_product(self):
+        product = create_product(organization=self.organization, actor=self.user, category=self.category, name="Oil Filter", existing_code="old-8921", alternate_codes=["OL-4420"])
+        self.assertEqual(product.primary_code, "OLD-8921")
+        self.assertEqual(list(search_products(organization=self.organization, query="OL-4420")), [product])
+        self.assertEqual(ProductCode.objects.filter(product=product).count(), 2)
+
+    def test_primary_and_aliases_cannot_conflict_inside_tenant(self):
+        create_product(organization=self.organization, actor=self.user, category=self.category, name="Oil Filter", existing_code="X1")
+        with self.assertRaises(CodeConflict):
+            create_product(organization=self.organization, actor=self.user, category=self.category, name="Air Filter", alternate_codes=["X1"])
+        self.assertEqual(Product.objects.filter(organization=self.organization).count(), 1)
+
+    def test_same_code_can_exist_in_another_tenant(self):
+        other = Organization.objects.create(name="Beta")
+        other_user = User.objects.create_user(username="beta", password="test-pass-12345")
+        Membership.objects.create(user=other_user, organization=other, role=Membership.Role.OWNER)
+        other_category = Category.objects.create(organization=other, name="Filters", code_prefix="FIL")
+        first = create_product(organization=self.organization, actor=self.user, category=self.category, name="Oil Filter", existing_code="SHARED1")
+        second = create_product(organization=other, actor=other_user, category=other_category, name="Oil Filter", existing_code="SHARED1")
+        self.assertNotEqual(first.pk, second.pk)
+
+    def test_product_detail_and_search_are_tenant_scoped(self):
+        other = Organization.objects.create(name="Beta")
+        other_user = User.objects.create_user(username="beta", password="test-pass-12345")
+        Membership.objects.create(user=other_user, organization=other, role=Membership.Role.OWNER)
+        other_category = Category.objects.create(organization=other, name="Filters", code_prefix="FIL")
+        other_product = create_product(organization=other, actor=other_user, category=other_category, name="Private Part", existing_code="PRIVATE1")
+        self.client.force_login(self.user)
+        response = self.client.get(reverse("product_detail", args=(other_product.pk,)))
+        self.assertEqual(response.status_code, 404)
+        response = self.client.get(reverse("product_list"), {"q": "PRIVATE1"})
+        self.assertNotContains(response, "Private Part")
+
+    def test_archive_and_restore_preserve_product_identity_and_codes(self):
+        product = create_product(organization=self.organization, actor=self.user, category=self.category, name="Oil Filter")
+        self.client.force_login(self.user)
+        response = self.client.post(reverse("product_archive", args=(product.pk,)))
+        self.assertRedirects(response, reverse("product_list"))
+        product.refresh_from_db()
+        code = product.primary_code
+        self.assertTrue(product.is_archived)
+        self.assertEqual(ProductCode.objects.filter(product=product).count(), 1)
+        self.assertNotContains(self.client.get(reverse("product_list")), product.name)
+        self.assertContains(self.client.get(reverse("product_list") + "?archived=1"), product.name)
+        response = self.client.post(reverse("product_restore", args=(product.pk,)))
+        self.assertRedirects(response, reverse("product_detail", args=(product.pk,)))
+        product.refresh_from_db()
+        self.assertFalse(product.is_archived)
+        self.assertEqual(product.primary_code, code)
+        self.assertContains(self.client.get(reverse("product_list")), product.name)
+        self.assertNotContains(self.client.get(reverse("product_list") + "?archived=1"), product.name)
+
+    def test_renaming_keeps_primary_code_and_old_aliases(self):
+        product = create_product(organization=self.organization, actor=self.user, category=self.category, name="Oil Filter", alternate_codes=["FIL-8921"])
+        primary = product.primary_code
+        self.client.force_login(self.user)
+        response = self.client.post(reverse("product_edit", args=(product.pk,)), {
+            "category": self.category.pk, "name": "Premium Oil Filter", "alternate_codes": "FIL-8921\nSUP-88",
+            "unit": "each", "description": "Updated details",
+        })
+        self.assertRedirects(response, reverse("product_detail", args=(product.pk,)))
+        product.refresh_from_db()
+        self.assertEqual(product.name, "Premium Oil Filter")
+        self.assertEqual(product.primary_code, primary)
+        self.assertSetEqual(set(product.codes.values_list("code", flat=True)), {primary, "FIL-8921", "SUP-88"})
+
+    def test_product_edit_get_form_is_prefilled(self):
+        product = create_product(organization=self.organization, actor=self.user, category=self.category, name="Oil Filter", alternate_codes=["FIL-8921"])
+        self.client.force_login(self.user)
+        response = self.client.get(reverse("product_edit", args=(product.pk,)))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.context["form"]["name"].value(), "Oil Filter")
+        self.assertEqual(response.context["form"]["alternate_codes"].value(), "FIL-8921")
+
+    def test_catalogue_results_are_paginated(self):
+        for number in range(52):
+            create_product(organization=self.organization, actor=self.user, category=self.category, name=f"Product {number:03d}", existing_code=f"PART{number:03d}")
+        self.client.force_login(self.user)
+        first = self.client.get(reverse("product_list"))
+        second = self.client.get(reverse("product_list"), {"page": "2"})
+        self.assertEqual(len(first.context["products"]), 50)
+        self.assertEqual(len(second.context["products"]), 2)

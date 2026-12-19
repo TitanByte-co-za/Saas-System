@@ -1,0 +1,9 @@
+.venv/
+.audit-venv/
+.cache/
+__pycache__/
+*.py[cod]
+*.sqlite3
+.env
+staticfiles/
+.coverage

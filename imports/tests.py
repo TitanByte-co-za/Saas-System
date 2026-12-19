@@ -1,0 +1,130 @@
+import io
+import uuid
+from decimal import Decimal
+from openpyxl import Workbook
+from django.contrib.auth.models import User
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.test import TestCase
+from django.urls import reverse
+from accounts.models import Membership, Organization
+from catalog.models import Category, Product, ProductCode, StockLocation
+from catalog.services import create_product
+from inventory.models import StockBalance, StockTransaction
+from inventory.services import apply_stock_transaction
+from .models import ImportBatch
+from .services import csv_safe
+
+class ProductImportTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username="owner", password="test-pass-12345")
+        self.organization = Organization.objects.create(name="Alpha")
+        Membership.objects.create(user=self.user, organization=self.organization, role=Membership.Role.OWNER)
+        Category.objects.create(organization=self.organization, name="Filters", code_prefix="FIL")
+        StockLocation.objects.create(organization=self.organization, name="Main", code="MAIN")
+        self.client.force_login(self.user)
+
+    def upload_csv(self, text, filename="stock.csv"):
+        upload = SimpleUploadedFile(filename, text.encode("utf-8"), content_type="text/csv")
+        return self.client.post(reverse("import_upload"), {"file": upload})
+
+    def test_csv_preview_then_commit_imports_product_and_opening_stock_once(self):
+        response = self.upload_csv("product_name,category,stock_code,alternate_codes,location_code,quantity,unit\nOil Filter,Filters,,FIL-8921|OL-4420,MAIN,12,each\n")
+        self.assertEqual(response.status_code, 302)
+        batch = ImportBatch.objects.get(organization=self.organization)
+        self.assertEqual(batch.status, ImportBatch.Status.PREVIEW)
+        self.assertFalse(Product.objects.exists())
+        self.assertEqual(batch.rows.get().errors, [])
+        response = self.client.post(reverse("import_commit", args=(batch.pk,)))
+        self.assertEqual(response.status_code, 302)
+        batch.refresh_from_db()
+        self.assertEqual(batch.status, ImportBatch.Status.COMPLETED)
+        product = Product.objects.get(organization=self.organization)
+        self.assertEqual(product.primary_code, "FILOF01")
+        self.assertSetEqual(set(product.codes.values_list("code", flat=True)), {"FILOF01", "FIL-8921", "OL-4420"})
+        self.assertEqual(StockBalance.objects.get(product=product).on_hand, Decimal("12.000"))
+        self.assertEqual(StockTransaction.objects.filter(organization=self.organization).count(), 1)
+        self.client.post(reverse("import_commit", args=(batch.pk,)))
+        self.assertEqual(Product.objects.filter(organization=self.organization).count(), 1)
+        self.assertEqual(StockTransaction.objects.filter(organization=self.organization).count(), 1)
+
+    def test_invalid_row_prevents_all_or_nothing_commit(self):
+        response = self.upload_csv("product_name,category,stock_code,quantity\nOil Filter,Missing,,3\n")
+        self.assertEqual(response.status_code, 302)
+        batch = ImportBatch.objects.get(organization=self.organization)
+        self.assertTrue(batch.rows.get().errors)
+        response = self.client.post(reverse("import_commit", args=(batch.pk,)))
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(ImportBatch.objects.get(pk=batch.pk).status, ImportBatch.Status.PREVIEW)
+        self.assertFalse(Product.objects.exists())
+
+    def test_xlsx_preview_and_tenant_scoped_batch_access(self):
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.append(["Product Name", "Category", "Stock Code", "Location Code", "Quantity"])
+        sheet.append(["Oil Filter", "Filters", "XLSX1", "MAIN", 2])
+        content = io.BytesIO()
+        workbook.save(content)
+        upload = SimpleUploadedFile("opening.xlsx", content.getvalue(), content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        response = self.client.post(reverse("import_upload"), {"file": upload})
+        self.assertEqual(response.status_code, 302)
+        batch = ImportBatch.objects.get(organization=self.organization)
+        other = Organization.objects.create(name="Other")
+        other_user = User.objects.create_user(username="other", password="test-pass-12345")
+        Membership.objects.create(user=other_user, organization=other, role=Membership.Role.OWNER)
+        self.client.force_login(other_user)
+        response = self.client.get(reverse("import_detail", args=(batch.pk,)), HTTP_HOST="localhost")
+        self.assertEqual(response.status_code, 404)
+        self.client.force_login(self.user)
+        response = self.client.get(reverse("import_detail", args=(batch.pk,)))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(batch.organization_id, self.organization.id)
+        self.assertNotEqual(batch.organization_id, other.id)
+
+    def test_export_is_tenant_scoped_and_neutralizes_spreadsheet_formulas(self):
+        self.assertEqual(csv_safe(" =HYPERLINK(\"https://bad\")"), "' =HYPERLINK(\"https://bad\")")
+        response = self.client.get(reverse("export_products"))
+        body = b"".join(response.streaming_content).decode("utf-8")
+        self.assertIn("product_name,category", body)
+        self.assertNotIn("Other Tenant Item", body)
+
+    def test_multi_location_export_round_trips_as_one_product(self):
+        category = Category.objects.get(organization=self.organization, name="Filters")
+        product = create_product(
+            organization=self.organization, actor=self.user, category=category, name="Oil Filter", alternate_codes=["SUP-88"],
+        )
+        main = StockLocation.objects.get(organization=self.organization, code="MAIN")
+        branch = StockLocation.objects.create(organization=self.organization, name="Branch", code="BRANCH")
+        apply_stock_transaction(organization=self.organization, actor=self.user, product_id=product.pk, kind="receive", changes=[(main, Decimal("8"))], reason="Opening", idempotency_key=uuid.uuid4())
+        apply_stock_transaction(organization=self.organization, actor=self.user, product_id=product.pk, kind="receive", changes=[(branch, Decimal("4"))], reason="Opening", idempotency_key=uuid.uuid4())
+        product.is_archived = True
+        product.save(update_fields=("is_archived",))
+        exported = self.client.get(reverse("export_products"))
+        csv_data = b"".join(exported.streaming_content)
+
+        target_org = Organization.objects.create(name="Target")
+        target_user = User.objects.create_user(username="target", password="test-pass-12345")
+        Membership.objects.create(user=target_user, organization=target_org, role=Membership.Role.OWNER)
+        Category.objects.create(organization=target_org, name="Filters", code_prefix="FIL")
+        StockLocation.objects.create(organization=target_org, name="Main", code="MAIN")
+        StockLocation.objects.create(organization=target_org, name="Branch", code="BRANCH")
+        self.client.force_login(target_user)
+        upload = SimpleUploadedFile("export.csv", csv_data, content_type="text/csv")
+        preview = self.client.post(reverse("import_upload"), {"file": upload})
+        self.assertEqual(preview.status_code, 302)
+        batch = ImportBatch.objects.get(organization=target_org)
+        self.assertEqual(batch.rows.count(), 2)
+        self.assertEqual(list(batch.rows.values_list("errors", flat=True)), [[], []])
+        self.client.post(reverse("import_commit", args=(batch.pk,)))
+        imported = Product.objects.get(organization=target_org)
+        self.assertTrue(imported.is_archived)
+        self.assertEqual(imported.codes.count(), 2)
+        balances = {balance.location.code: balance.on_hand for balance in StockBalance.objects.filter(product=imported).select_related("location")}
+        self.assertEqual(balances, {"MAIN": Decimal("8.000"), "BRANCH": Decimal("4.000")})
+
+    def test_repeated_primary_code_with_conflicting_product_details_is_blocked(self):
+        response = self.upload_csv("product_name,category,stock_code,location_code,quantity\nOil Filter,Filters,PART1,MAIN,1\nDifferent Part,Filters,PART1,MAIN,2\n")
+        self.assertEqual(response.status_code, 302)
+        batch = ImportBatch.objects.get(organization=self.organization)
+        self.assertTrue(batch.rows.get(row_number=3).errors)
+        self.client.post(reverse("import_commit", args=(batch.pk,)))
+        self.assertFalse(Product.objects.filter(organization=self.organization).exists())

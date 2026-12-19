@@ -1,0 +1,160 @@
+from django.contrib import messages
+from django.contrib.auth import login
+from django.contrib.auth.models import User
+from django.conf import settings
+from django.db import IntegrityError, transaction
+from django.db.models import Q
+from django.shortcuts import get_object_or_404, redirect, render
+from django.urls import reverse
+from django.utils import timezone
+from django.views.decorators.http import require_http_methods, require_POST
+from functools import wraps
+from .forms import InvitationAcceptanceForm, MemberAddForm
+from .models import Membership, OrganizationInvitation
+from .services import (WRITE_ROLES, InvitationError, accept_invitation,
+                       create_invitation, invitation_by_token, invited_user_for_email,
+                       membership_required, revoke_invitation)
+
+def _protect_invitation_response(view):
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        response = view(*args, **kwargs)
+        response["Referrer-Policy"] = "no-referrer"
+        response["Cache-Control"] = "no-store"
+        return response
+    return wrapped
+
+def _may_manage(request):
+    return request.membership.role in (Membership.Role.OWNER, Membership.Role.ADMIN)
+
+@membership_required(WRITE_ROLES)
+@require_http_methods(["GET", "POST"])
+def member_list(request):
+    if not _may_manage(request):
+        messages.error(request, "Only owners and administrators can manage members.")
+        return redirect("dashboard")
+    org=request.membership.organization
+    form=MemberAddForm(actor_role=request.membership.role,prefix="existing")
+    invitation_form=MemberAddForm(actor_role=request.membership.role,prefix="invite")
+    if request.method=="POST" and request.POST.get("action")=="invite":
+        invitation_form=MemberAddForm(request.POST,actor_role=request.membership.role,prefix="invite")
+        if invitation_form.is_valid():
+            try:
+                _,token=create_invitation(organization=org,actor=request.user,email=invitation_form.cleaned_data["email"],role=invitation_form.cleaned_data["role"])
+            except InvitationError as exc:
+                invitation_form.add_error(None,str(exc))
+            else:
+                request.session["new_invitation_url"]=request.build_absolute_uri(reverse("invitation_accept",kwargs={"token":token}))
+                messages.success(request,"Invitation created. Copy and share the link yourself; no email was sent.")
+                return redirect("member_list")
+    elif request.method=="POST":
+        form=MemberAddForm(request.POST,actor_role=request.membership.role,prefix="existing")
+        if form.is_valid():
+            email=form.cleaned_data["email"]
+            try: user=invited_user_for_email(email)
+            except InvitationError as exc:
+                form.add_error("email",str(exc))
+            else:
+                if not user:
+                    form.add_error("email","No existing account uses this email. Create an invitation instead.")
+                elif not user.is_active:
+                    form.add_error("email","This account is disabled. Ask a system administrator to reactivate it.")
+                elif Membership.objects.filter(organization=org,user=user).exists():
+                    form.add_error("email","This user already has a membership in this organization.")
+                else:
+                    try:
+                        with transaction.atomic():
+                            Membership.objects.create(organization=org,user=user,role=form.cleaned_data["role"])
+                    except IntegrityError:
+                        form.add_error("email","This account was added by another request. Refresh the member list.")
+                    else:
+                        messages.success(request,"Organization member added.")
+                        return redirect("member_list")
+    members=Membership.objects.filter(organization=org).select_related("user").order_by("created_at")
+    pending=OrganizationInvitation.objects.filter(organization=org,accepted_at__isnull=True,revoked_at__isnull=True,expires_at__gt=timezone.now()).order_by("-created_at")
+    invite_url=request.session.pop("new_invitation_url",None)
+    return render(request,"accounts/member_list.html",{"members":members,"form":form,"invitation_form":invitation_form,"invite_url":invite_url,"pending_invitations":pending})
+
+@membership_required(WRITE_ROLES)
+@require_POST
+def invitation_revoke(request,invitation_id):
+    if not _may_manage(request):
+        messages.error(request,"Only owners and administrators can manage invitations.")
+        return redirect("dashboard")
+    try: revoke_invitation(organization=request.membership.organization,actor=request.user,invitation_id=invitation_id)
+    except InvitationError as exc: messages.error(request,str(exc))
+    else: messages.success(request,"Invitation revoked.")
+    return redirect("member_list")
+
+@_protect_invitation_response
+@require_http_methods(["GET", "POST"])
+def invitation_accept(request,token):
+    try:
+        invitation=invitation_by_token(token)
+    except InvitationError:
+        return render(request,"accounts/invitation_invalid.html",status=404)
+    try: existing=invited_user_for_email(invitation.email)
+    except InvitationError as exc:
+        return render(request,"accounts/invitation_invalid.html",{"message":str(exc)},status=409)
+    if existing is None and not settings.DEBUG:
+        return render(request,"accounts/invitation_invalid.html",{"message":"New account creation requires verified email support, which is not configured. Ask your organization owner to provision the account first."},status=503)
+    form=InvitationAcceptanceForm(request.POST if request.method=="POST" else None)
+    error_message=None
+    if existing and not existing.is_active:
+        return render(request,"accounts/invitation_invalid.html",{"message":"This account is disabled. Contact the organization owner."},status=403)
+    matching=bool(existing and request.user.is_authenticated and request.user.pk==existing.pk)
+    if request.method=="POST":
+        if existing and not matching:
+            error_message="Sign in to the invited account, then reopen this invitation."
+        elif request.user.is_authenticated and not existing:
+            error_message="Sign out before creating the invited account."
+        elif not existing and form.is_valid():
+            try:
+                user,organization=accept_invitation(token=token,name=form.cleaned_data["name"],password=form.cleaned_data["password"])
+            except InvitationError as exc:
+                form.add_error(None,str(exc))
+            else:
+                login(request,user); request.session["organization_id"]=organization.pk
+                messages.success(request,"Your account is ready and you joined the organization.")
+                return redirect("dashboard")
+        elif existing and matching:
+            try:
+                user,organization=accept_invitation(token=token,name=existing.first_name or existing.username,password="",actor=existing)
+            except InvitationError as exc:
+                error_message=str(exc)
+            else:
+                login(request,user); request.session["organization_id"]=organization.pk
+                messages.success(request,"You joined the organization.")
+                return redirect("dashboard")
+    return render(request,"accounts/invitation_accept.html",{"invitation":invitation,"form":form,"existing_account":bool(existing),"matching_user":matching,"error_message":error_message})
+
+@membership_required(WRITE_ROLES)
+@require_POST
+def member_update(request,membership_id):
+    if not _may_manage(request):
+        messages.error(request,"Only owners and administrators can manage members.")
+        return redirect("dashboard")
+    current=request.membership
+    target=get_object_or_404(Membership.objects.select_related("user"),pk=membership_id,organization=current.organization)
+    if target.role==Membership.Role.OWNER or target.user_id==request.user.id:
+        messages.error(request,"Owner and self access changes must be handled separately.")
+        return redirect("member_list")
+    if current.role==Membership.Role.ADMIN and target.role==Membership.Role.ADMIN:
+        messages.error(request,"Administrators cannot change another administrator.")
+        return redirect("member_list")
+    allowed={Membership.Role.MANAGER,Membership.Role.STAFF,Membership.Role.READ_ONLY}
+    if current.role==Membership.Role.OWNER: allowed.add(Membership.Role.ADMIN)
+    role=request.POST.get("role")
+    if role not in allowed:
+        messages.error(request,"That membership role is not allowed.")
+    else:
+        action=request.POST.get("action")
+        if action not in ("save","deactivate","reactivate"):
+            messages.error(request,"Unknown member action.")
+            return redirect("member_list")
+        if action=="deactivate": target.is_active=False
+        elif action=="reactivate": target.is_active=True
+        target.role=role
+        target.save(update_fields=("role","is_active"))
+        messages.success(request,"Member access updated.")
+    return redirect("member_list")

@@ -1,0 +1,195 @@
+from django.contrib import messages
+from django.core.paginator import Paginator
+from django.db import IntegrityError
+from django.shortcuts import get_object_or_404, redirect, render
+from django.views.decorators.http import require_http_methods
+from accounts.services import STOCK_ROLES, membership_required
+from .forms import StockTransactionForm
+from .models import StockBalance, StockTransaction
+from .services import StockError, apply_stock_transaction, stock_availability_queryset
+
+@membership_required()
+def movement_list(request):
+    organization = request.membership.organization
+    transactions = Paginator(StockTransaction.objects.filter(organization=organization).select_related("created_by").prefetch_related("movements__product__codes", "movements__location"), 50).get_page(request.GET.get("transactions_page"))
+    balances = Paginator(stock_availability_queryset(organization).select_related("product", "location").prefetch_related("product__codes").order_by("product__name", "location__name"), 100).get_page(request.GET.get("balances_page"))
+    return render(request, "inventory/movement_list.html", {
+        "transactions": transactions, "balances": balances,
+        "transactions_previous_url": _page_url(request, transactions, "transactions_page", "previous"),
+        "transactions_next_url": _page_url(request, transactions, "transactions_page", "next"),
+        "balances_previous_url": _page_url(request, balances, "balances_page", "previous"),
+        "balances_next_url": _page_url(request, balances, "balances_page", "next"),
+    })
+
+def _page_url(request, page, parameter, direction):
+    if direction == "previous" and not page.has_previous():
+        return ""
+    if direction == "next" and not page.has_next():
+        return ""
+    params = request.GET.copy()
+    params[parameter] = page.previous_page_number() if direction == "previous" else page.next_page_number()
+    return f"{request.path}?{params.urlencode()}"
+
+@membership_required(STOCK_ROLES)
+@require_http_methods(["GET", "POST"])
+def transaction_create(request):
+    organization = request.membership.organization
+    form = StockTransactionForm(request.POST or None, organization=organization)
+    if request.method == "POST" and form.is_valid():
+        data = form.cleaned_data
+        quantity = data["quantity"]
+        if data["kind"] == "receive":
+            changes = [(data["source_location"], abs(quantity))]
+        elif data["kind"] == "issue":
+            changes = [(data["source_location"], -abs(quantity))]
+        elif data["kind"] == "adjust":
+            changes = [(data["source_location"], quantity)]
+        else:
+            changes = [(data["source_location"], -abs(quantity)), (data["destination_location"], abs(quantity))]
+        try:
+            record, created = apply_stock_transaction(organization=organization, actor=request.user, product_id=data["product"].pk, kind=data["kind"], changes=changes, reason=data["reason"], idempotency_key=data["idempotency_key"])
+        except (StockError, IntegrityError) as error:
+            form.add_error(None, str(error))
+        else:
+            messages.success(request, "Stock transaction recorded." if created else "This stock request was already recorded; no duplicate was created.")
+            return redirect("movement_list")
+    return render(request, "inventory/transaction_form.html", {"form": form})
+
+@membership_required()
+def reorder_list(request):
+    from .models import ReorderRule
+    from .services import reorder_recommendations
+    organization = request.membership.organization
+    rules = ReorderRule.objects.filter(organization=organization).select_related("product", "location")
+    return render(request, "inventory/reorder_list.html", {
+        "rules": rules,
+        "recommendations": reorder_recommendations(organization),
+        "can_manage_rules": request.membership.role in ("owner", "admin", "manager"),
+    })
+
+@membership_required(("owner", "admin", "manager"))
+@require_http_methods(["GET", "POST"])
+def reorder_rule_create(request):
+    from .forms import ReorderRuleForm
+    from .models import ReorderRule
+    from django.db import IntegrityError
+    organization = request.membership.organization
+    form = ReorderRuleForm(request.POST or None, organization=organization)
+    if request.method == "POST" and form.is_valid():
+        try:
+            form.save()
+        except IntegrityError:
+            form.add_error(None, "A reorder rule already exists for this product and location. Edit the existing rule instead.")
+        else:
+            messages.success(request, "Reorder rule saved. Suggestions update from current stock and approved purchase orders.")
+            return redirect("reorder_list")
+    return render(request, "inventory/reorder_rule_form.html", {"form": form, "heading": "Add reorder rule"})
+
+@membership_required(("owner", "admin", "manager"))
+@require_http_methods(["GET", "POST"])
+def reorder_rule_edit(request, rule_id):
+    from .forms import ReorderRuleForm
+    from .models import ReorderRule
+    organization = request.membership.organization
+    rule = get_object_or_404(ReorderRule, organization=organization, pk=rule_id)
+    form = ReorderRuleForm(request.POST or None, instance=rule, organization=organization)
+    if request.method == "POST" and form.is_valid():
+        try:
+            form.save()
+        except IntegrityError:
+            form.add_error(None, "A reorder rule already exists for this product and location.")
+        else:
+            messages.success(request, "Reorder rule updated.")
+            return redirect("reorder_list")
+    return render(request, "inventory/reorder_rule_form.html", {"form": form, "heading": "Edit reorder rule", "rule": rule})
+
+@membership_required()
+def stocktake_list(request):
+    from .models import Stocktake
+    rows = Stocktake.objects.filter(organization=request.membership.organization).select_related("location", "created_by")[:100]
+    return render(request, "inventory/stocktake_list.html", {"stocktakes": rows, "can_manage": request.membership.role in ("owner", "admin", "manager")})
+
+@membership_required(STOCK_ROLES)
+@require_http_methods(["GET", "POST"])
+def stocktake_create(request):
+    from .forms import StocktakeStartForm
+    from .stocktakes import create_stocktake, StockError
+    organization = request.membership.organization
+    form = StocktakeStartForm(request.POST or None, organization=organization)
+    if request.method == "POST" and form.is_valid():
+        try:
+            stocktake = create_stocktake(organization=organization, actor=request.user, location_id=form.cleaned_data["location"].pk)
+        except StockError as error:
+            form.add_error(None, str(error))
+        else:
+            messages.success(request, "Stocktake started. Record physical counts, then ask a manager to post the differences.")
+            return redirect("stocktake_detail", stocktake_id=stocktake.pk)
+    return render(request, "inventory/stocktake_start.html", {"form": form})
+
+@membership_required()
+@require_http_methods(["GET", "POST"])
+def stocktake_detail(request, stocktake_id):
+    from .models import Stocktake, StocktakeLine
+    from .stocktakes import StockError, record_stocktake_count, record_stocktake_counts, post_stocktake, cancel_stocktake
+    organization = request.membership.organization
+    stocktake = get_object_or_404(Stocktake.objects.select_related("location"), organization=organization, pk=stocktake_id)
+    if request.method == "POST":
+        action = request.POST.get("action")
+        if action == "save_counts":
+            counts = {key[6:]: value for key, value in request.POST.items() if key.startswith("count_") and value.strip()}
+            try:
+                saved = record_stocktake_counts(organization=organization, actor=request.user, stocktake_id=stocktake.pk, raw_counts=counts)
+            except StockError as error:
+                messages.error(request, str(error))
+            else:
+                messages.success(request, f"Saved {saved} product count{'s' if saved != 1 else ''}.")
+                return redirect("stocktake_detail", stocktake_id=stocktake.pk)
+        elif action == "count":
+            from .forms import StocktakeCountForm
+            raw_line_id = request.POST.get("line_id", "")
+            try:
+                if not raw_line_id.isascii() or not raw_line_id.isdecimal() or len(raw_line_id) > 19 or not 1 <= int(raw_line_id) <= 9223372036854775807:
+                    raise ValueError
+                line_id = int(raw_line_id)
+            except ValueError:
+                messages.error(request, "Choose a valid product line before saving a count.")
+                return redirect("stocktake_detail", stocktake_id=stocktake.pk)
+            line = get_object_or_404(StocktakeLine, stocktake=stocktake, pk=line_id)
+            form = StocktakeCountForm(request.POST, instance=line)
+            if form.is_valid():
+                try:
+                    record_stocktake_count(organization=organization, actor=request.user, line_id=line.pk, raw_quantity=form.cleaned_data["counted_quantity"])
+                except StockError as error:
+                    messages.error(request, str(error))
+                else:
+                    messages.success(request, "Count saved.")
+                    return redirect("stocktake_detail", stocktake_id=stocktake.pk)
+            else:
+                messages.error(request, "Enter a valid non-negative count with up to three decimal places.")
+        elif action == "post":
+            try:
+                post_stocktake(organization=organization, actor=request.user, stocktake_id=stocktake.pk)
+            except StockError as error:
+                messages.error(request, str(error))
+            else:
+                messages.success(request, "Stocktake posted to the audited stock ledger.")
+                return redirect("stocktake_detail", stocktake_id=stocktake.pk)
+        elif action == "cancel":
+            try:
+                cancel_stocktake(organization=organization, actor=request.user, stocktake_id=stocktake.pk)
+            except StockError as error:
+                messages.error(request, str(error))
+            else:
+                messages.success(request, "Stocktake cancelled. No stock was changed.")
+                return redirect("stocktake_detail", stocktake_id=stocktake.pk)
+    lines = list(StocktakeLine.objects.filter(stocktake=stocktake).select_related("product").order_by("product__name"))
+    counted = sum(line.counted_quantity is not None for line in lines)
+    for line in lines:
+        line.variance = line.counted_quantity - line.expected_quantity if line.counted_quantity is not None else None
+    return render(request, "inventory/stocktake_detail.html", {
+        "stocktake": stocktake,
+        "lines": lines,
+        "counted": counted,
+        "can_count": request.membership.role in ("owner", "admin", "manager", "staff"),
+        "can_post": request.membership.role in ("owner", "admin", "manager"),
+    })

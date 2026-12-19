@@ -1,0 +1,156 @@
+import uuid
+from decimal import Decimal, InvalidOperation
+from django import forms
+from catalog.models import Product, StockLocation
+from .models import Party, SalesOrder, SalesOrderLine
+
+class PartyForm(forms.ModelForm):
+    class Meta:
+        model=Party
+        fields=("name","email","phone")
+    def __init__(self,*args,organization,kind,**kwargs):
+        super().__init__(*args,**kwargs)
+        self.organization=organization
+        self.kind=kind
+    def clean_name(self):
+        name=self.cleaned_data["name"].strip()
+        duplicates=Party.objects.filter(organization=self.organization,kind=self.kind,name__iexact=name)
+        if self.instance.pk:
+            duplicates=duplicates.exclude(pk=self.instance.pk)
+        if duplicates.exists():
+            raise forms.ValidationError("A record with this name, ignoring letter case, already exists in this workspace, including archived records.")
+        return name
+    def save(self,commit=True):
+        party=super().save(commit=False)
+        party.organization=self.organization
+        party.kind=self.kind
+        if commit:
+            party.save()
+            self.save_m2m()
+        return party
+
+class SalesOrderForm(forms.Form):
+    customer=forms.ModelChoiceField(queryset=Party.objects.none())
+    location=forms.ModelChoiceField(queryset=StockLocation.objects.none())
+    product=forms.ModelChoiceField(queryset=Product.objects.none())
+    quantity=forms.CharField(max_length=24)
+    unit_price=forms.CharField(max_length=24)
+    for _n in range(2,6):
+        locals()[f"product_{_n}"]=forms.ModelChoiceField(queryset=Product.objects.none(),required=False,label=f"Product {_n}")
+        locals()[f"quantity_{_n}"]=forms.CharField(max_length=24,required=False,label=f"Quantity {_n}")
+        locals()[f"unit_price_{_n}"]=forms.CharField(max_length=24,required=False,label=f"Unit price {_n}")
+    def __init__(self,*args,organization,**kwargs):
+        super().__init__(*args,**kwargs)
+        self.fields["customer"].queryset=Party.objects.filter(organization=organization,kind=Party.Kind.CUSTOMER,is_archived=False)
+        self.fields["location"].queryset=StockLocation.objects.filter(organization=organization,is_active=True)
+        self.fields["product"].queryset=Product.objects.filter(organization=organization,is_archived=False)
+        for n in range(2,6): self.fields[f"product_{n}"].queryset=self.fields["product"].queryset
+    def clean_quantity(self):
+        return _decimal(self.cleaned_data["quantity"],max_places=3,positive=True)
+    def clean_unit_price(self):
+        return _decimal(self.cleaned_data["unit_price"],max_places=2,positive=False)
+    def clean(self):
+        cleaned=super().clean(); products=[]
+        for n in range(1,6):
+            suffix="" if n==1 else f"_{n}"
+            product=cleaned.get("product"+suffix); q=cleaned.get("quantity"+suffix); price=cleaned.get("unit_price"+suffix)
+            if not product:
+                if q or price: self.add_error("product"+suffix,"Choose a product for this line.")
+                continue
+            try: q=_decimal(q,max_places=3,positive=True); price=_decimal(price,max_places=2,positive=False)
+            except forms.ValidationError as exc: self.add_error("quantity"+suffix,str(exc)); continue
+            products.append((product.pk,q,price))
+        if len({line[0] for line in products})!=len(products): self.add_error(None,"Each product can appear only once per order.")
+        if products: cleaned["lines"]=products
+        elif not self.errors: self.add_error(None,"Add at least one product line.")
+        return cleaned
+
+class QuoteForm(forms.Form):
+    customer=forms.ModelChoiceField(queryset=Party.objects.none())
+    product=forms.ModelChoiceField(queryset=Product.objects.none())
+    quantity=forms.CharField(max_length=24)
+    unit_price=forms.CharField(max_length=24)
+    for _n in range(2,6):
+        locals()[f"product_{_n}"]=forms.ModelChoiceField(queryset=Product.objects.none(),required=False,label=f"Product {_n}")
+        locals()[f"quantity_{_n}"]=forms.CharField(max_length=24,required=False,label=f"Quantity {_n}")
+        locals()[f"unit_price_{_n}"]=forms.CharField(max_length=24,required=False,label=f"Unit price {_n}")
+    def __init__(self,*args,organization,**kwargs):
+        super().__init__(*args,**kwargs)
+        self.fields["customer"].queryset=Party.objects.filter(organization=organization,kind=Party.Kind.CUSTOMER,is_archived=False)
+        self.fields["product"].queryset=Product.objects.filter(organization=organization,is_archived=False)
+        for n in range(2,6): self.fields[f"product_{n}"].queryset=self.fields["product"].queryset
+    def clean(self):
+        cleaned=super().clean(); lines=[]
+        for n in range(1,6):
+            suffix="" if n==1 else f"_{n}"
+            product=cleaned.get("product"+suffix); q=cleaned.get("quantity"+suffix); price=cleaned.get("unit_price"+suffix)
+            if not product:
+                if q or price: self.add_error("product"+suffix,"Choose a product for this line.")
+                continue
+            try: q=_decimal(q,max_places=3,positive=True); price=_decimal(price,max_places=2,positive=False)
+            except forms.ValidationError as exc: self.add_error("quantity"+suffix,str(exc)); continue
+            lines.append((product.pk,q,price))
+        if len({line[0] for line in lines})!=len(lines): self.add_error(None,"Each product can appear only once per quote.")
+        if lines: cleaned["lines"]=lines
+        elif not self.errors: self.add_error(None,"Add at least one product line.")
+        return cleaned
+
+class QuoteConvertForm(forms.Form):
+    location=forms.ModelChoiceField(queryset=StockLocation.objects.none())
+    def __init__(self,*args,organization,**kwargs):
+        super().__init__(*args,**kwargs)
+        self.fields["location"].queryset=StockLocation.objects.filter(organization=organization,is_active=True)
+
+class PurchaseOrderForm(forms.Form):
+    supplier=forms.ModelChoiceField(queryset=Party.objects.none())
+    location=forms.ModelChoiceField(queryset=StockLocation.objects.none())
+    product=forms.ModelChoiceField(queryset=Product.objects.none())
+    quantity=forms.CharField(max_length=24)
+    for _n in range(2,6):
+        locals()[f"product_{_n}"]=forms.ModelChoiceField(queryset=Product.objects.none(),required=False,label=f"Product {_n}")
+        locals()[f"quantity_{_n}"]=forms.CharField(max_length=24,required=False,label=f"Quantity {_n}")
+    def __init__(self,*args,organization,**kwargs):
+        super().__init__(*args,**kwargs)
+        self.fields["supplier"].queryset=Party.objects.filter(organization=organization,kind=Party.Kind.SUPPLIER,is_archived=False)
+        self.fields["location"].queryset=StockLocation.objects.filter(organization=organization,is_active=True)
+        self.fields["product"].queryset=Product.objects.filter(organization=organization,is_archived=False)
+        for n in range(2,6): self.fields[f"product_{n}"].queryset=self.fields["product"].queryset
+    def clean(self):
+        cleaned=super().clean(); lines=[]
+        for n in range(1,6):
+            suffix="" if n==1 else f"_{n}"
+            product=cleaned.get("product"+suffix); quantity=cleaned.get("quantity"+suffix)
+            if not product:
+                if quantity: self.add_error("product"+suffix,"Choose a product for this line.")
+                continue
+            try: quantity=_decimal(quantity,max_places=3,positive=True)
+            except forms.ValidationError as exc: self.add_error("quantity"+suffix,str(exc)); continue
+            lines.append((product.pk,quantity))
+        if len({line[0] for line in lines})!=len(lines): self.add_error(None,"Each product can appear only once per purchase order.")
+        if lines: cleaned["lines"]=lines
+        elif not self.errors: self.add_error(None,"Add at least one product line.")
+        return cleaned
+
+class ReceiveForm(forms.Form):
+    quantity=forms.CharField(max_length=24)
+    idempotency_key=forms.UUIDField(widget=forms.HiddenInput)
+    def __init__(self,*args,**kwargs):
+        super().__init__(*args,**kwargs)
+        if not self.is_bound: self.initial["idempotency_key"]=uuid.uuid4()
+    def clean_quantity(self): return _decimal(self.cleaned_data["quantity"],max_places=3,positive=True)
+
+class DispatchForm(forms.Form):
+    quantity=forms.CharField(max_length=24)
+    idempotency_key=forms.UUIDField(widget=forms.HiddenInput)
+    def __init__(self,*args,**kwargs):
+        super().__init__(*args,**kwargs)
+        if not self.is_bound: self.initial["idempotency_key"]=uuid.uuid4()
+    def clean_quantity(self): return _decimal(self.cleaned_data["quantity"],max_places=3,positive=True)
+
+def _decimal(raw,*,max_places,positive):
+    try: value=Decimal(raw)
+    except (InvalidOperation,TypeError): raise forms.ValidationError("Enter a valid number.")
+    maximum=Decimal("999999999999999.999") if max_places==3 else Decimal("9999999999999999.99")
+    if not value.is_finite() or (value<=0 if positive else value<0) or value.as_tuple().exponent < -max_places or value>maximum:
+        raise forms.ValidationError("Enter a valid positive amount with no excess decimal places.")
+    return value

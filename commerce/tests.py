@@ -1,0 +1,246 @@
+import uuid
+from decimal import Decimal
+from django.contrib.auth.models import User
+from django.test import TestCase, TransactionTestCase, skipUnlessDBFeature
+from django.urls import reverse
+from django.db import connections, IntegrityError, transaction
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+from accounts.models import Membership, Organization
+from catalog.models import Category, Product, StockLocation
+from catalog.services import create_product
+from inventory.models import StockBalance, StockMovement, StockReservation
+from inventory.services import InsufficientStock, apply_stock_transaction
+from .models import Party, PurchaseOrder, PurchaseOrderLine, Quote, SalesOrder
+from .services import (CommerceError, approve_purchase_order, cancel_order, create_order,
+                       dispatch_order, receive_purchase_order, create_quote, accept_quote, convert_quote_to_order)
+
+class CommerceWorkflowTests(TestCase):
+    def setUp(self):
+        self.user=User.objects.create_user(username="seller",password="test-pass-12345")
+        self.org=Organization.objects.create(name="Tenant")
+        Membership.objects.create(user=self.user,organization=self.org,role=Membership.Role.OWNER)
+        category=Category.objects.create(organization=self.org,name="Parts",code_prefix="PAR")
+        self.product=create_product(organization=self.org,actor=self.user,category=category,name="Filter")
+        self.location=StockLocation.objects.create(organization=self.org,name="Main",code="MAIN")
+        self.customer=Party.objects.create(organization=self.org,kind=Party.Kind.CUSTOMER,name="Customer")
+        self.supplier=Party.objects.create(organization=self.org,kind=Party.Kind.SUPPLIER,name="Supplier")
+        apply_stock_transaction(organization=self.org,actor=self.user,product_id=self.product.pk,kind="receive",changes=[(self.location,Decimal("10"))],reason="Opening",idempotency_key=uuid.uuid4())
+
+    def order(self,q=5):
+        return create_order(organization=self.org,actor=self.user,customer=self.customer,location=self.location,lines=[(self.product.pk,str(q),"2.50")])
+
+    def test_order_reserves_without_changing_physical_balance(self):
+        order=self.order()
+        self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,Decimal("10.000"))
+        self.assertEqual(order.stock_reservations.get().open_quantity,Decimal("5"))
+        self.client.force_login(self.user)
+        response=self.client.get("/inventory/")
+        self.assertEqual(response.status_code,200)
+        self.assertEqual(response.context["balances"][0].available,Decimal("5.000"))
+        with self.assertRaises(InsufficientStock): self.order(6)
+
+    def test_partial_dispatch_consumes_reserved_and_physical_once(self):
+        order=self.order(); line=order.lines.get(); key=uuid.uuid4()
+        txs=dispatch_order(organization=self.org,actor=self.user,order=order,idempotency_key=key,quantities={line.pk:"2"})
+        self.assertEqual(len(txs),1)
+        dispatch_order(organization=self.org,actor=self.user,order=order,idempotency_key=key,quantities={line.pk:"2"})
+        self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,Decimal("8.000"))
+        self.assertEqual(order.stock_reservations.get().open_quantity,Decimal("3"))
+
+    def test_final_dispatch_replay_and_adjustment_reservation_guard(self):
+        order=self.order(); line=order.lines.get(); key=uuid.uuid4()
+        dispatch_order(organization=self.org,actor=self.user,order=order,idempotency_key=key,quantities={line.pk:"5"})
+        self.assertEqual(dispatch_order(organization=self.org,actor=self.user,order=order,idempotency_key=key,quantities={line.pk:"5"}),[])
+        self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,Decimal("5.000"))
+        order2=self.order(4)
+        with self.assertRaises(InsufficientStock):
+            apply_stock_transaction(organization=self.org,actor=self.user,product_id=self.product.pk,kind="adjust",changes=[(self.location,Decimal("-2"))],reason="Count correction",idempotency_key=uuid.uuid4())
+
+    def test_cancel_releases_reservation_and_duplicate_product_rejected(self):
+        order=self.order()
+        cancel_order(organization=self.org,actor=self.user,order=order)
+        self.assertEqual(order.stock_reservations.get().open_quantity,Decimal("0"))
+        with self.assertRaises(CommerceError):
+            create_order(organization=self.org,actor=self.user,customer=self.customer,location=self.location,lines=[(self.product.pk,"1","2"),(self.product.pk,"1","3")])
+
+    def test_amounts_are_bounded_by_decimal_storage_precision(self):
+        with self.assertRaises(CommerceError): self.order("1000000000000000")
+        with self.assertRaises(CommerceError): create_quote(organization=self.org,actor=self.user,customer=self.customer,lines=[(self.product.pk,"1","10000000000000000.00")])
+
+    def test_cross_tenant_customer_and_member_are_denied(self):
+        foreign=Party.objects.create(organization=Organization.objects.create(name="Foreign"),kind=Party.Kind.CUSTOMER,name="Foreign")
+        with self.assertRaises(CommerceError):
+            create_order(organization=self.org,actor=self.user,customer=foreign,location=self.location,lines=[(self.product.pk,"1","2")])
+
+    def test_quote_has_no_stock_effect_until_acceptance_and_conversion(self):
+        quote=create_quote(organization=self.org,actor=self.user,customer=self.customer,lines=[(self.product.pk,"3","4.20")])
+        self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,Decimal("10.000"))
+        self.assertFalse(StockReservation.objects.exists())
+        accept_quote(organization=self.org,actor=self.user,quote=quote)
+        self.assertFalse(StockReservation.objects.exists())
+        order=convert_quote_to_order(organization=self.org,actor=self.user,quote=quote,location=self.location)
+        self.assertEqual(order.source_quote_id,quote.pk)
+        self.assertEqual(order.stock_reservations.get().open_quantity,Decimal("3"))
+        with self.assertRaises(CommerceError): convert_quote_to_order(organization=self.org,actor=self.user,quote=quote,location=self.location)
+
+    def test_purchase_receipt_requires_approval_and_is_idempotent(self):
+        po=PurchaseOrder.objects.create(organization=self.org,supplier=self.supplier,location=self.location,created_by=self.user)
+        line=PurchaseOrderLine.objects.create(order=po,product=self.product,quantity=Decimal("4"))
+        with self.assertRaises(CommerceError): receive_purchase_order(organization=self.org,actor=self.user,order=po,idempotency_key=uuid.uuid4(),quantities={line.pk:"2"})
+        approve_purchase_order(organization=self.org,actor=self.user,order=po)
+        key=uuid.uuid4(); receipt,created=receive_purchase_order(organization=self.org,actor=self.user,order=po,idempotency_key=key,quantities={line.pk:"2"})
+        replay,replayed=receive_purchase_order(organization=self.org,actor=self.user,order=po,idempotency_key=key,quantities={line.pk:"2"})
+        self.assertTrue(created); self.assertFalse(replayed); self.assertEqual(receipt.pk,replay.pk)
+        self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,Decimal("12.000"))
+        self.assertEqual(line.__class__.objects.get(pk=line.pk).quantity_received,Decimal("2"))
+
+    def test_sales_pages_are_tenant_scoped_and_create_workflow(self):
+        self.client.force_login(self.user)
+        response=self.client.get("/commerce/customers/")
+        self.assertEqual(response.status_code,200)
+        response=self.client.post("/commerce/customers/new/",{"name":"Web Customer","email":"buyer@example.com","phone":"123"})
+        self.assertEqual(response.status_code,302)
+        customer=Party.objects.get(name="Web Customer",organization=self.org)
+        response=self.client.post("/commerce/orders/new/",{"customer":customer.pk,"location":self.location.pk,"product":self.product.pk,"quantity":"1","unit_price":"4.25"})
+        self.assertEqual(response.status_code,302)
+        order=SalesOrder.objects.get(customer=customer)
+        self.assertEqual(order.stock_reservations.get().open_quantity,Decimal("1"))
+        self.assertEqual(self.client.get(f"/commerce/orders/{order.pk}/").status_code,200)
+        self.assertEqual(self.client.post(f"/commerce/orders/{order.pk+999}/lines/1/dispatch/",{}).status_code,404)
+
+    def test_quote_and_purchase_forms_accept_multiple_distinct_lines(self):
+        second=create_product(organization=self.org,actor=self.user,category=self.product.category,name="Pump")
+        self.client.force_login(self.user)
+        response=self.client.post("/commerce/quotes/new/",{"customer":self.customer.pk,"product":self.product.pk,"quantity":"2","unit_price":"3.25","product_2":second.pk,"quantity_2":"4","unit_price_2":"7.50"})
+        self.assertEqual(response.status_code,302)
+        quote=Quote.objects.get(customer=self.customer)
+        self.assertEqual(quote.lines.count(),2)
+        response=self.client.post("/commerce/purchases/new/",{"supplier":self.supplier.pk,"location":self.location.pk,"product":self.product.pk,"quantity":"3","product_2":second.pk,"quantity_2":"6"})
+        self.assertEqual(response.status_code,302)
+        po=PurchaseOrder.objects.get(supplier=self.supplier)
+        self.assertEqual(po.lines.count(),2)
+
+    def test_fresh_tenant_can_manage_supplier_and_complete_purchase_receipt(self):
+        self.client.force_login(self.user)
+        self.assertEqual(self.client.get("/commerce/suppliers/").status_code,200)
+        response=self.client.post("/commerce/suppliers/new/",{"name":"Local Parts","email":"orders@local.test","phone":"123"})
+        self.assertEqual(response.status_code,302)
+        supplier=Party.objects.get(organization=self.org,kind=Party.Kind.SUPPLIER,name="Local Parts")
+        response=self.client.post("/commerce/purchases/new/",{"supplier":supplier.pk,"location":self.location.pk,"product":self.product.pk,"quantity":"3"})
+        self.assertEqual(response.status_code,302)
+        po=PurchaseOrder.objects.get(supplier=supplier)
+        line=po.lines.get()
+        self.client.post(f"/commerce/purchases/{po.pk}/approve/")
+        response=self.client.post(f"/commerce/purchases/{po.pk}/lines/{line.pk}/receive/",{"quantity":"2","idempotency_key":uuid.uuid4()})
+        self.assertEqual(response.status_code,302)
+        self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,Decimal("12.000"))
+
+    def test_party_duplicate_is_shown_as_form_error_and_archived_records_restore(self):
+        self.client.force_login(self.user)
+        self.client.post("/commerce/customers/new/",{"name":"Repeat Customer","email":"a@example.test","phone":""})
+        duplicate=self.client.post("/commerce/customers/new/",{"name":"repeat customer","email":"b@example.test","phone":""})
+        self.assertEqual(duplicate.status_code,200)
+        self.assertIn("name",duplicate.context["form"].errors)
+        customer=Party.objects.get(organization=self.org,kind=Party.Kind.CUSTOMER,name="Repeat Customer")
+        self.client.post(f"/commerce/customers/{customer.pk}/archive/")
+        customer.refresh_from_db(); self.assertTrue(customer.is_archived)
+        self.assertEqual(self.client.get("/commerce/customers/").status_code,200)
+        self.client.post(f"/commerce/customers/{customer.pk}/restore/")
+        customer.refresh_from_db(); self.assertFalse(customer.is_archived)
+
+    def test_party_name_uniqueness_is_case_insensitive_in_database(self):
+        Party.objects.create(organization=self.org,kind=Party.Kind.SUPPLIER,name="Parts Co")
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                Party.objects.create(organization=self.org,kind=Party.Kind.SUPPLIER,name="parts co")
+
+    def test_reorder_suggestion_prefills_a_reviewable_draft_purchase_order(self):
+        from inventory.models import ReorderRule
+        self.client.force_login(self.user)
+        ReorderRule.objects.create(organization=self.org,product=self.product,location=self.location,reorder_point=11,target_level=15)
+        page=self.client.get(reverse("reorder_list"))
+        self.assertEqual(page.status_code,200)
+        suggestion=page.context["recommendations"][0]
+        response=self.client.get(f"/commerce/purchases/new/?product={self.product.pk}&location={self.location.pk}&quantity={suggestion['suggested_quantity']}")
+        self.assertEqual(response.status_code,200)
+        self.assertEqual(response.context["form"]["product"].value(),str(self.product.pk))
+        self.assertEqual(response.context["form"]["location"].value(),str(self.location.pk))
+        self.assertEqual(response.context["form"]["quantity"].value(),str(suggestion["suggested_quantity"]))
+        self.assertFalse(PurchaseOrder.objects.exists())
+
+    def test_supplier_choices_and_party_routes_are_tenant_scoped(self):
+        other=Organization.objects.create(name="Other tenant")
+        foreign=Party.objects.create(organization=other,kind=Party.Kind.SUPPLIER,name="Foreign supplier")
+        self.client.force_login(self.user)
+        page=self.client.get("/commerce/purchases/new/")
+        self.assertNotContains(page,"Foreign supplier")
+        response=self.client.get(f"/commerce/suppliers/{foreign.pk}/edit/")
+        self.assertEqual(response.status_code,404)
+
+    def test_quote_to_dispatch_browser_journey(self):
+        self.client.force_login(self.user)
+        response=self.client.post("/commerce/quotes/new/",{"customer":self.customer.pk,"product":self.product.pk,"quantity":"2","unit_price":"3.25"})
+        self.assertEqual(response.status_code,302)
+        quote=Quote.objects.get(customer=self.customer)
+        self.assertEqual(StockReservation.objects.count(),0)
+        self.client.post(f"/commerce/quotes/{quote.pk}/accept/")
+        response=self.client.post(f"/commerce/quotes/{quote.pk}/convert/",{"location":self.location.pk})
+        self.assertEqual(response.status_code,302)
+        order=SalesOrder.objects.get(source_quote=quote)
+        line=order.lines.get(); key=uuid.uuid4()
+        response=self.client.post(f"/commerce/orders/{order.pk}/lines/{line.pk}/dispatch/",{"quantity":"1","idempotency_key":key})
+        self.assertEqual(response.status_code,302)
+        self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,Decimal("9.000"))
+
+    def test_purchase_order_browser_journey(self):
+        self.client.force_login(self.user)
+        response=self.client.post("/commerce/purchases/new/",{"supplier":self.supplier.pk,"location":self.location.pk,"product":self.product.pk,"quantity":"3"})
+        self.assertEqual(response.status_code,302)
+        po=PurchaseOrder.objects.get(supplier=self.supplier)
+        line=po.lines.get()
+        self.client.post(f"/commerce/purchases/{po.pk}/approve/")
+        response=self.client.post(f"/commerce/purchases/{po.pk}/lines/{line.pk}/receive/",{"quantity":"2","idempotency_key":uuid.uuid4()})
+        self.assertEqual(response.status_code,302)
+        self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,Decimal("12.000"))
+
+    def test_staff_can_dispatch_and_receive_but_not_approve(self):
+        staff=User.objects.create_user(username="warehouse@example.test",password="test-pass-12345")
+        Membership.objects.create(organization=self.org,user=staff,role=Membership.Role.STAFF)
+        order=self.order(2); line=order.lines.get()
+        key=uuid.uuid4()
+        dispatch_order(organization=self.org,actor=staff,order=order,idempotency_key=key,quantities={line.pk:"1"})
+        supplier_po=PurchaseOrder.objects.create(organization=self.org,supplier=self.supplier,location=self.location,created_by=self.user)
+        po_line=PurchaseOrderLine.objects.create(order=supplier_po,product=self.product,quantity=Decimal("2"))
+        approve_purchase_order(organization=self.org,actor=self.user,order=supplier_po)
+        receipt,_=receive_purchase_order(organization=self.org,actor=staff,order=supplier_po,idempotency_key=uuid.uuid4(),quantities={po_line.pk:"1"})
+        self.assertEqual(receipt.received_by_id,staff.pk)
+        self.client.force_login(staff)
+        self.assertEqual(self.client.get(f"/commerce/orders/{order.pk}/lines/{line.pk}/dispatch/").status_code,200)
+        self.assertEqual(self.client.get(f"/commerce/purchases/{supplier_po.pk}/lines/{po_line.pk}/receive/").status_code,200)
+        with self.assertRaises(CommerceError): approve_purchase_order(organization=self.org,actor=staff,order=PurchaseOrder.objects.create(organization=self.org,supplier=self.supplier,location=self.location,created_by=self.user))
+
+@skipUnlessDBFeature("has_select_for_update")
+class CommerceConcurrencyTests(TransactionTestCase):
+    reset_sequences=True
+    def setUp(self):
+        self.user=User.objects.create_user(username="parallel",password="test-pass-12345")
+        self.org=Organization.objects.create(name="Parallel")
+        Membership.objects.create(user=self.user,organization=self.org,role=Membership.Role.OWNER)
+        category=Category.objects.create(organization=self.org,name="Parts",code_prefix="PAR")
+        self.product=create_product(organization=self.org,actor=self.user,category=category,name="Widget")
+        self.location=StockLocation.objects.create(organization=self.org,name="Main",code="MAIN")
+        self.customer=Party.objects.create(organization=self.org,kind=Party.Kind.CUSTOMER,name="Customer")
+        apply_stock_transaction(organization=self.org,actor=self.user,product_id=self.product.pk,kind="receive",changes=[(self.location,Decimal("5"))],reason="Opening",idempotency_key=uuid.uuid4())
+    def test_concurrent_orders_cannot_reserve_more_than_stock(self):
+        barrier=Barrier(2)
+        def reserve(_):
+            try:
+                barrier.wait(timeout=10)
+                create_order(organization=self.org,actor=self.user,customer=self.customer,location=self.location,lines=[(self.product.pk,"4","1.00")])
+                return True
+            except InsufficientStock: return False
+            finally: connections.close_all()
+        with ThreadPoolExecutor(max_workers=2) as pool: outcomes=list(pool.map(reserve,range(2)))
+        self.assertEqual(outcomes.count(True),1)
+        self.assertEqual(sum(StockReservation.objects.values_list("quantity_reserved",flat=True)),Decimal("4.000"))

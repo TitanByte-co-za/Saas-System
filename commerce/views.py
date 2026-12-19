@@ -1,0 +1,215 @@
+from django.contrib import messages
+from django.core.paginator import Paginator
+from django.db import IntegrityError
+from django.shortcuts import get_object_or_404, redirect, render
+from django.views.decorators.http import require_http_methods, require_POST
+from accounts.services import WRITE_ROLES, STOCK_ROLES, membership_required
+from inventory.models import StockReservation
+from .forms import PartyForm, SalesOrderForm, DispatchForm, QuoteForm, QuoteConvertForm, PurchaseOrderForm, ReceiveForm
+from .models import Party, Quote, SalesOrder, SalesOrderLine, PurchaseOrder, PurchaseOrderLine
+from .services import CommerceError, InsufficientStock, create_order, cancel_order, dispatch_order, create_quote, accept_quote, mark_quote_sent, convert_quote_to_order, create_purchase_order, approve_purchase_order, receive_purchase_order
+
+def _party_urls(kind):
+    return ("customer_list", "customer_create", "customer_edit") if kind == Party.Kind.CUSTOMER else ("supplier_list", "supplier_create", "supplier_edit")
+
+@membership_required()
+def party_list(request,kind):
+    if kind not in Party.Kind.values:
+        from django.http import Http404
+        raise Http404
+    name,create_name,_=_party_urls(kind)
+    parties=Party.objects.filter(organization=request.membership.organization,kind=kind).order_by("is_archived","name")
+    return render(request,"commerce/party_list.html",{"parties":parties,"kind":kind,"title":"Customers" if kind==Party.Kind.CUSTOMER else "Suppliers","create_url":create_name})
+
+@membership_required(WRITE_ROLES)
+@require_http_methods(["GET","POST"])
+def party_create(request,kind):
+    if kind not in Party.Kind.values:
+        from django.http import Http404
+        raise Http404
+    list_name,_,_=_party_urls(kind)
+    form=PartyForm(request.POST or None,organization=request.membership.organization,kind=kind)
+    if request.method=="POST" and form.is_valid():
+        try: form.save()
+        except IntegrityError: form.add_error("name","A record with this name, ignoring letter case, already exists in this workspace.")
+        else:
+            messages.success(request,"Customer added." if kind==Party.Kind.CUSTOMER else "Supplier added.")
+            return redirect(list_name)
+    heading="Add customer" if kind==Party.Kind.CUSTOMER else "Add supplier"
+    return render(request,"commerce/party_form.html",{"form":form,"heading":heading,"list_url":list_name})
+
+@membership_required(WRITE_ROLES)
+@require_http_methods(["GET","POST"])
+def party_edit(request,kind,party_id):
+    if kind not in Party.Kind.values:
+        from django.http import Http404
+        raise Http404
+    list_name,_,edit_name=_party_urls(kind)
+    organization=request.membership.organization
+    party=get_object_or_404(Party,organization=organization,kind=kind,pk=party_id)
+    form=PartyForm(request.POST or None,instance=party,organization=organization,kind=kind)
+    if request.method=="POST" and form.is_valid():
+        try: form.save()
+        except IntegrityError: form.add_error("name","A record with this name, ignoring letter case, already exists in this workspace.")
+        else:
+            messages.success(request,"Record updated.")
+            return redirect(list_name)
+    return render(request,"commerce/party_form.html",{"form":form,"heading":"Edit record","list_url":list_name,"party":party})
+
+@membership_required(WRITE_ROLES)
+@require_POST
+def party_archive(request,kind,party_id):
+    if kind not in Party.Kind.values:
+        from django.http import Http404
+        raise Http404
+    list_name,_,_=_party_urls(kind)
+    party=get_object_or_404(Party,organization=request.membership.organization,kind=kind,pk=party_id)
+    party.is_archived=True; party.save(update_fields=("is_archived",))
+    messages.success(request,"Record archived. Existing transaction history is retained.")
+    return redirect(list_name)
+
+@membership_required(WRITE_ROLES)
+@require_POST
+def party_restore(request,kind,party_id):
+    if kind not in Party.Kind.values:
+        from django.http import Http404
+        raise Http404
+    list_name,_,_=_party_urls(kind)
+    party=get_object_or_404(Party,organization=request.membership.organization,kind=kind,pk=party_id)
+    party.is_archived=False; party.save(update_fields=("is_archived",))
+    messages.success(request,"Record restored.")
+    return redirect(list_name)
+
+@membership_required()
+def order_list(request):
+    qs=SalesOrder.objects.filter(organization=request.membership.organization).select_related("customer","location").order_by("-created_at")
+    page=Paginator(qs,50).get_page(request.GET.get("page"))
+    return render(request,"commerce/order_list.html",{"orders":page})
+
+@membership_required(WRITE_ROLES)
+@require_http_methods(["GET","POST"])
+def order_create(request):
+    org=request.membership.organization; form=SalesOrderForm(request.POST or None,organization=org)
+    if request.method=="POST" and form.is_valid():
+        d=form.cleaned_data
+        try: order=create_order(organization=org,actor=request.user,customer=d["customer"],location=d["location"],lines=d["lines"])
+        except (CommerceError,InsufficientStock) as exc: form.add_error(None,str(exc))
+        else: messages.success(request,"Order created and available stock reserved."); return redirect("order_detail",order_id=order.pk)
+    return render(request,"commerce/order_form.html",{"form":form})
+
+@membership_required()
+def order_detail(request,order_id):
+    org=request.membership.organization
+    order=get_object_or_404(SalesOrder.objects.filter(organization=org).select_related("customer","location"),pk=order_id)
+    lines=order.lines.select_related("product").all()
+    reservations=StockReservation.objects.filter(sales_order=order).select_related("product")
+    return render(request,"commerce/order_detail.html",{"order":order,"lines":lines,"reservations":reservations})
+
+@membership_required(STOCK_ROLES)
+@require_http_methods(["GET","POST"])
+def order_dispatch(request,order_id,line_id):
+    org=request.membership.organization
+    order=get_object_or_404(SalesOrder.objects.filter(organization=org),pk=order_id)
+    line=get_object_or_404(SalesOrderLine.objects.filter(order=order),pk=line_id)
+    reservation=get_object_or_404(StockReservation.objects.filter(sales_order=order,product=line.product,location=order.location))
+    form=DispatchForm(request.POST or None)
+    if request.method=="POST" and form.is_valid():
+        d=form.cleaned_data
+        try: dispatch_order(organization=org,actor=request.user,order=order,idempotency_key=d["idempotency_key"],quantities={line.pk:d["quantity"]})
+        except (CommerceError,InsufficientStock) as exc: form.add_error(None,str(exc))
+        else: messages.success(request,"Dispatch recorded in stock history."); return redirect("order_detail",order_id=order.pk)
+    return render(request,"commerce/dispatch_form.html",{"form":form,"order":order,"line":line,"reservation":reservation})
+
+@membership_required(WRITE_ROLES)
+@require_http_methods(["POST"])
+def order_cancel(request,order_id):
+    order=get_object_or_404(SalesOrder,pk=order_id,organization=request.membership.organization)
+    try: cancel_order(organization=request.membership.organization,actor=request.user,order=order)
+    except CommerceError as exc: messages.error(request,str(exc))
+    else: messages.success(request,"Order cancelled and remaining reservations released.")
+    return redirect("order_detail",order_id=order.pk)
+
+@membership_required()
+def quote_list(request):
+    quotes=Quote.objects.filter(organization=request.membership.organization).select_related("customer").order_by("-created_at")
+    return render(request,"commerce/quote_list.html",{"quotes":quotes})
+
+@membership_required(WRITE_ROLES)
+@require_http_methods(["GET","POST"])
+def quote_create(request):
+    org=request.membership.organization; form=QuoteForm(request.POST or None,organization=org)
+    if request.method=="POST" and form.is_valid():
+        d=form.cleaned_data
+        try: quote=create_quote(organization=org,actor=request.user,customer=d["customer"],lines=d["lines"])
+        except CommerceError as exc: form.add_error(None,str(exc))
+        else: messages.success(request,"Quote created. No stock has been reserved."); return redirect("quote_list")
+    return render(request,"commerce/quote_form.html",{"form":form})
+
+@membership_required(WRITE_ROLES)
+@require_http_methods(["POST"])
+def quote_accept(request,quote_id):
+    quote=get_object_or_404(Quote,pk=quote_id,organization=request.membership.organization)
+    try: accept_quote(organization=request.membership.organization,actor=request.user,quote=quote)
+    except CommerceError as exc: messages.error(request,str(exc))
+    else: messages.success(request,"Quote accepted. Choose a location to reserve stock and create an order.")
+    return redirect("quote_list")
+
+@membership_required(WRITE_ROLES)
+@require_http_methods(["POST"])
+def quote_mark_sent(request,quote_id):
+    quote=get_object_or_404(Quote,pk=quote_id,organization=request.membership.organization)
+    try: mark_quote_sent(organization=request.membership.organization,actor=request.user,quote=quote)
+    except CommerceError as exc: messages.error(request,str(exc))
+    else: messages.success(request,"Quote marked as sent. Email delivery is not configured.")
+    return redirect("quote_list")
+
+@membership_required(WRITE_ROLES)
+@require_http_methods(["GET","POST"])
+def quote_convert(request,quote_id):
+    org=request.membership.organization; quote=get_object_or_404(Quote,pk=quote_id,organization=org)
+    form=QuoteConvertForm(request.POST or None,organization=org)
+    if request.method=="POST" and form.is_valid():
+        try: order=convert_quote_to_order(organization=org,actor=request.user,quote=quote,location=form.cleaned_data["location"])
+        except (CommerceError,InsufficientStock) as exc: form.add_error(None,str(exc))
+        else: messages.success(request,"Quote converted to an order and stock reserved."); return redirect("order_detail",order_id=order.pk)
+    return render(request,"commerce/quote_convert.html",{"form":form,"quote":quote})
+
+@membership_required()
+def purchase_order_list(request):
+    orders=PurchaseOrder.objects.filter(organization=request.membership.organization).select_related("supplier","location").order_by("-created_at")
+    return render(request,"commerce/purchase_order_list.html",{"orders":orders})
+
+@membership_required(WRITE_ROLES)
+@require_http_methods(["GET","POST"])
+def purchase_order_create(request):
+    org=request.membership.organization
+    initial={key:request.GET.get(key) for key in ("product","location","quantity") if request.GET.get(key)}
+    form=PurchaseOrderForm(request.POST or None,organization=org,initial=initial)
+    if request.method=="POST" and form.is_valid():
+        d=form.cleaned_data
+        try: order=create_purchase_order(organization=org,actor=request.user,supplier=d["supplier"],location=d["location"],lines=d["lines"])
+        except CommerceError as exc: form.add_error(None,str(exc))
+        else: messages.success(request,"Draft purchase order created. Approve it before receiving stock."); return redirect("purchase_order_list")
+    has_suppliers=Party.objects.filter(organization=org,kind=Party.Kind.SUPPLIER,is_archived=False).exists()
+    return render(request,"commerce/purchase_order_form.html",{"form":form,"has_suppliers":has_suppliers})
+
+@membership_required(WRITE_ROLES)
+@require_http_methods(["POST"])
+def purchase_order_approve(request,order_id):
+    order=get_object_or_404(PurchaseOrder,pk=order_id,organization=request.membership.organization)
+    try: approve_purchase_order(organization=request.membership.organization,actor=request.user,order=order)
+    except (CommerceError,PurchaseOrder.DoesNotExist) as exc: messages.error(request,str(exc))
+    else: messages.success(request,"Purchase order approved and can now be received.")
+    return redirect("purchase_order_list")
+
+@membership_required(STOCK_ROLES)
+@require_http_methods(["GET","POST"])
+def purchase_order_receive(request,order_id,line_id):
+    org=request.membership.organization; order=get_object_or_404(PurchaseOrder,pk=order_id,organization=org)
+    line=get_object_or_404(PurchaseOrderLine,pk=line_id,order=order); form=ReceiveForm(request.POST or None)
+    if request.method=="POST" and form.is_valid():
+        d=form.cleaned_data
+        try: receive_purchase_order(organization=org,actor=request.user,order=order,idempotency_key=d["idempotency_key"],quantities={line.pk:d["quantity"]})
+        except (CommerceError,InsufficientStock) as exc: form.add_error(None,str(exc))
+        else: messages.success(request,"Goods receipt recorded in stock history."); return redirect("purchase_order_list")
+    return render(request,"commerce/receive_form.html",{"form":form,"order":order,"line":line})

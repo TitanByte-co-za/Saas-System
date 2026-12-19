@@ -1,0 +1,296 @@
+import csv
+import hashlib
+import io
+import json
+import re
+import uuid
+import zipfile
+from decimal import Decimal, InvalidOperation
+from pathlib import PurePath
+
+from defusedxml.common import DefusedXmlException
+from django.db import IntegrityError, transaction
+from django.utils import timezone
+from openpyxl import load_workbook
+
+from accounts.models import Organization
+from accounts.models import Membership
+from catalog.codes import validate_code
+from catalog.models import Category, ProductCode, StockLocation
+from catalog.services import CodeConflict
+from .models import ImportBatch, ImportRow
+
+MAX_UPLOAD_BYTES = 5 * 1024 * 1024
+MAX_XLSX_UNCOMPRESSED_BYTES = 25 * 1024 * 1024
+MAX_ROWS = 500
+MAX_COLUMNS = 40
+MAX_INPUT_ROWS = MAX_ROWS + 1
+REQUIRED_FIELDS = {"product_name", "category"}
+HEADER_ALIASES = {
+    "product": "product_name", "name": "product_name", "item_name": "product_name",
+    "category_name": "category", "primary_code": "stock_code", "code": "stock_code",
+    "aliases": "alternate_codes", "location": "location_code", "on_hand": "quantity", "stock_quantity": "quantity", "archived": "is_archived",
+}
+
+class ImportValidationError(Exception):
+    pass
+
+def _normalize_header(value):
+    key = re.sub(r"[^a-z0-9]+", "_", str(value or "").strip().lower()).strip("_")
+    return HEADER_ALIASES.get(key, key)
+
+def _read_records(content, filename):
+    suffix = PurePath(filename).suffix.lower()
+    if suffix == ".csv":
+        try:
+            text = content.decode("utf-8-sig")
+        except UnicodeDecodeError as error:
+            raise ImportValidationError("CSV files must use UTF-8 encoding.") from error
+        if "\x00" in text:
+            raise ImportValidationError("The file contains invalid characters.")
+        try:
+            reader = csv.reader(io.StringIO(text, newline=""))
+            rows = []
+            for row in reader:
+                if len(rows) >= MAX_INPUT_ROWS:
+                    raise ImportValidationError(f"A file may contain at most {MAX_ROWS} data rows.")
+                if len(row) > MAX_COLUMNS:
+                    raise ImportValidationError(f"A file may contain at most {MAX_COLUMNS} columns.")
+                rows.append(row)
+        except ImportValidationError:
+            raise
+        except csv.Error as error:
+            raise ImportValidationError("The CSV structure is invalid.") from error
+    elif suffix == ".xlsx":
+        try:
+            with zipfile.ZipFile(io.BytesIO(content)) as archive:
+                if len(archive.infolist()) > 1000 or sum(item.file_size for item in archive.infolist()) > MAX_XLSX_UNCOMPRESSED_BYTES:
+                    raise ImportValidationError("The spreadsheet expands beyond the allowed size.")
+                if any(item.file_size > MAX_XLSX_UNCOMPRESSED_BYTES for item in archive.infolist()):
+                    raise ImportValidationError("The spreadsheet contains an oversized component.")
+            workbook = load_workbook(io.BytesIO(content), read_only=True, data_only=True)
+            try:
+                sheet = workbook.active
+                if sheet.max_row > MAX_INPUT_ROWS or sheet.max_column > MAX_COLUMNS:
+                    raise ImportValidationError(f"A file may contain at most {MAX_ROWS} data rows and {MAX_COLUMNS} columns.")
+                rows = [list(row) for row in sheet.iter_rows(max_row=MAX_INPUT_ROWS, max_col=sheet.max_column, values_only=True)]
+            finally:
+                workbook.close()
+        except ImportValidationError:
+            raise
+        except Exception as error:
+            raise ImportValidationError("The spreadsheet could not be read. Upload a valid .xlsx workbook.") from error
+    else:
+        raise ImportValidationError("Upload a .csv or .xlsx file.")
+    if not rows:
+        raise ImportValidationError("The file is empty.")
+    headers = [_normalize_header(value) for value in rows[0]]
+    if not REQUIRED_FIELDS.issubset(set(headers)):
+        raise ImportValidationError("The header row must include product_name and category (common name variants are accepted).")
+    if len(headers) != len(set(headers)):
+        raise ImportValidationError("The file contains duplicate columns after header normalization.")
+    if len(rows) - 1 > MAX_ROWS:
+        raise ImportValidationError(f"A file may contain at most {MAX_ROWS} data rows.")
+    records = []
+    for values in rows[1:]:
+        if not any(value not in (None, "") for value in values):
+            continue
+        record = {}
+        for index, key in enumerate(headers):
+            value = values[index] if index < len(values) else ""
+            record[key] = "" if value is None else str(value).strip()
+        records.append(record)
+    if not records:
+        raise ImportValidationError("The file has a header but no product rows.")
+    return records
+
+def _validate_records(organization, records):
+    categories = {item.name.casefold(): item for item in Category.objects.filter(organization=organization)}
+    locations = {item.code.upper(): item for item in StockLocation.objects.filter(organization=organization, is_active=True)}
+    existing_codes = set(ProductCode.objects.filter(organization=organization).values_list("code", flat=True))
+    seen_codes = {}
+    product_groups = {}
+    staged = []
+    for row_number, data in enumerate(records, start=2):
+        errors = []
+        raw_name = data.get("product_name", "").strip()
+        name = raw_name[:200]
+        category_name = data.get("category", "").strip()
+        if len(category_name) > 100:
+            errors.append("Category name must be 100 characters or fewer.")
+            category_name = category_name[:100]
+        if not name:
+            errors.append("Product name is required and must be 200 characters or fewer.")
+        if len(raw_name) > 200:
+            errors.append("Product name is required and must be 200 characters or fewer.")
+        category = categories.get(category_name.casefold()) if category_name else None
+        if category is None:
+            errors.append("Category was not found in this organization.")
+        code = data.get("stock_code", "").strip()
+        if len(code) > 64:
+            errors.append("Codes must be 64 characters or fewer.")
+            code = code[:64]
+        if code:
+            try:
+                code = validate_code(code)
+            except ValueError as error:
+                errors.append(str(error))
+        group_key = f"code:{code}" if code and re.fullmatch(r"[A-Z0-9][A-Z0-9._/-]*", code) else f"row:{row_number}"
+        raw_aliases = data.get("alternate_codes", "")
+        if len(raw_aliases) > 4000 or len(re.split(r"[|;\n]", raw_aliases)) > 50:
+            errors.append("Use at most 50 alternate codes per product.")
+            raw_aliases = ""
+        aliases = []
+        row_aliases = set()
+        for raw_alias in re.split(r"[|;\n]", raw_aliases):
+            if not raw_alias.strip():
+                continue
+            try:
+                alias = validate_code(raw_alias)
+            except ValueError as error:
+                errors.append(str(error))
+                continue
+            if alias in row_aliases or alias == code:
+                errors.append(f"Code {alias} appears more than once in this product row.")
+            else:
+                aliases.append(alias)
+            row_aliases.add(alias)
+        quantity_text = data.get("quantity", "0") or "0"
+        try:
+            if len(quantity_text) > 24:
+                raise InvalidOperation
+            quantity = Decimal(quantity_text)
+            if not quantity.is_finite() or quantity < 0 or quantity.as_tuple().exponent < -3:
+                raise InvalidOperation
+        except (InvalidOperation, ValueError):
+            quantity = Decimal("0")
+            errors.append("Quantity must be zero or greater, with at most three decimal places.")
+        if quantity > Decimal("999999999999999.999"):
+            errors.append("Quantity is too large.")
+        location_code = data.get("location_code", "").strip().upper()
+        if len(location_code) > 24:
+            errors.append("Location code must be 24 characters or fewer.")
+            location_code = location_code[:24]
+        location = locations.get(location_code) if location_code else None
+        if quantity > 0 and location is None:
+            errors.append("A valid active location_code is required when quantity is greater than zero.")
+        if len(data.get("description", "")) > 10000:
+            errors.append("Description must be 10,000 characters or fewer.")
+        description = data.get("description", "")[:10000]
+        unit = (data.get("unit", "each") or "each")[:24]
+        if len(data.get("unit", "each")) > 24:
+            errors.append("Unit must be 24 characters or fewer.")
+        archived_text = data.get("is_archived", "false").strip().casefold()
+        if archived_text in {"true", "yes", "1"}:
+            is_archived = True
+        elif archived_text in {"false", "no", "0", ""}:
+            is_archived = False
+        else:
+            is_archived = False
+            errors.append("is_archived must be true/false, yes/no, or 1/0.")
+        identity = (category.pk if category else None, name.casefold(), tuple(sorted(set(aliases))), unit, description, is_archived)
+        group = product_groups.get(group_key)
+        if code:
+            seen = seen_codes.get(code)
+            if code in existing_codes:
+                errors.append(f"Stock code {code} is already used; review it instead of merging products.")
+            elif seen is not None and (seen[0] != group_key or seen[1] != "primary"):
+                errors.append(f"Stock code {code} is already used by another product row.")
+            else:
+                seen_codes[code] = (group_key, "primary")
+        for alias in set(aliases):
+            seen = seen_codes.get(alias)
+            if alias in existing_codes:
+                errors.append(f"Alternate code {alias} is already used; review it instead of merging products.")
+            elif seen is not None and (seen[0] != group_key or seen[1] != "alias"):
+                errors.append(f"Alternate code {alias} is already used by another product row.")
+            else:
+                seen_codes[alias] = (group_key, "alias")
+        if group is None:
+            product_groups[group_key] = {"identity": identity, "locations": set()}
+        elif group["identity"] != identity:
+            errors.append("Rows with the same primary stock code must have identical product details and alternate codes.")
+        location_identity = location.pk if location else None
+        group = product_groups[group_key]
+        if location_identity in group["locations"]:
+            errors.append("The same product and location appear more than once in this file.")
+        group["locations"].add(location_identity)
+        staged.append({"row_number": row_number, "data": {
+            "product_name": name, "category_name": category.name if category else category_name,
+            "category_id": category.pk if category else None,
+            "stock_code": code, "alternate_codes": aliases, "quantity": format(quantity, "f"),
+            "location_code": location.code if location else location_code,
+            "location_id": location.pk if location else None, "unit": (data.get("unit", "each") or "each")[:24],
+            "description": description, "is_archived": is_archived, "group_key": group_key,
+        }, "errors": errors})
+    return staged
+
+def preview_import(*, organization, actor, uploaded_file):
+    roles = (Membership.Role.OWNER, Membership.Role.ADMIN, Membership.Role.MANAGER)
+    if not Membership.objects.filter(organization=organization, user=actor, is_active=True, role__in=roles).exists():
+        raise ImportValidationError("An active catalog manager membership is required.")
+    content = uploaded_file.read(MAX_UPLOAD_BYTES + 1)
+    if len(content) > MAX_UPLOAD_BYTES:
+        raise ImportValidationError("Files must be 5 MB or smaller.")
+    filename = PurePath(uploaded_file.name).name[:240]
+    file_hash = hashlib.sha256(content).hexdigest()
+    records = _read_records(content, filename)
+    rows = _validate_records(organization, records)
+    batch = ImportBatch.objects.create(organization=organization, created_by=actor, original_filename=filename, file_sha256=file_hash, row_count=len(rows))
+    ImportRow.objects.bulk_create([ImportRow(batch=batch, row_number=row["row_number"], data=row["data"], errors=row["errors"]) for row in rows])
+    return batch
+
+@transaction.atomic
+def commit_import(*, organization, actor, batch_id):
+    roles = (Membership.Role.OWNER, Membership.Role.ADMIN, Membership.Role.MANAGER)
+    if not Membership.objects.filter(organization=organization, user=actor, is_active=True, role__in=roles).exists():
+        raise ImportValidationError("An active catalog manager membership is required.")
+    batch = ImportBatch.objects.select_for_update().filter(organization=organization, pk=batch_id).first()
+    if batch is None:
+        raise ImportValidationError("Import preview was not found.")
+    if batch.status == ImportBatch.Status.COMPLETED:
+        return batch, False
+    rows = list(batch.rows.select_for_update().order_by("row_number"))
+    if any(row.errors for row in rows):
+        raise ImportValidationError("Resolve all row errors in a new preview before committing.")
+    from catalog.services import create_product
+    from inventory.models import StockTransaction
+    from inventory.services import apply_stock_transaction
+
+    category_ids = {row.data.get("category_id") for row in rows}
+    location_ids = {row.data.get("location_id") for row in rows if row.data.get("location_id")}
+    categories = {item.pk: item for item in Category.objects.filter(organization=organization, pk__in=category_ids)}
+    locations = {item.pk: item for item in StockLocation.objects.filter(organization=organization, is_active=True, pk__in=location_ids)}
+    groups = {}
+    for row in rows:
+        groups.setdefault(row.data["group_key"], []).append(row)
+    for group_rows in groups.values():
+        data = group_rows[0].data
+        category = categories.get(data.get("category_id"))
+        if category is None:
+            raise ImportValidationError("A category changed after preview. Upload the file again for a fresh preview.")
+        try:
+            product = create_product(organization=organization, actor=actor, category=category, name=data["product_name"], existing_code=data["stock_code"], alternate_codes=data["alternate_codes"], unit=data["unit"], description=data["description"])
+        except (CodeConflict, IntegrityError, ValueError) as error:
+            # The outer transaction rolls back every earlier row and the batch status.
+            raise ImportValidationError("A product code changed after preview. Upload the file again to review the conflict.") from error
+        for row in group_rows:
+            quantity = Decimal(row.data["quantity"])
+            location = locations.get(row.data.get("location_id")) if row.data.get("location_id") else None
+            if quantity > 0 and location is None:
+                raise ImportValidationError("A stock location changed after preview. Upload the file again for a fresh preview.")
+            if quantity > 0:
+                apply_stock_transaction(organization=organization, actor=actor, product_id=product.pk, kind=StockTransaction.Kind.RECEIVE, changes=[(location, quantity)], reason=f"Opening stock import: {batch.original_filename}"[:240], idempotency_key=uuid.uuid5(batch.pk, str(row.row_number)))
+        if data["is_archived"]:
+            product.is_archived = True
+            product.save(update_fields=("is_archived", "updated_at"))
+    batch.status = ImportBatch.Status.COMPLETED
+    batch.completed_at = timezone.now()
+    batch.save(update_fields=("status", "completed_at"))
+    return batch, True
+
+def csv_safe(value):
+    text = str(value if value is not None else "")
+    if text.lstrip().startswith(("=", "+", "-", "@", "\t", "\r")):
+        return "'" + text
+    return text

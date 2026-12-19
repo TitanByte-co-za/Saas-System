@@ -1,0 +1,109 @@
+# Architecture and first-slice contracts
+
+## Application shape
+
+The app is a provisional Django modular monolith. A single relational database is the source of truth. Browser actions use authenticated Django sessions, CSRF-protected forms, server-side role checks, and organization-scoped querysets. Templates are server rendered; styling is functional and provisional until SHA-LIA supplies approved designs. No public API, background queue, billing provider, or external service is connected.
+
+Hosted databases are PostgreSQL. SQLite is supported for local development and fast tests, but it is not used to claim row-lock or concurrent stock guarantees. PostgreSQL row locks plus tenant-scoped unique constraints protect stock updates and generated code allocation.
+
+## Current module boundaries
+
+| Module | Responsibility | Current limits |
+| --- | --- | --- |
+| `accounts` | Users, organizations, memberships, roles, active organization context | Self-service signup is local-development only; owners/admins can manage existing accounts and create one-time expiring invitation links. Links are shared manually; no email delivery or password reset. Login failure throttling uses hashed identifiers in the database |
+| `catalog` | Categories, stable products, unified primary/alternate identifiers, locations | One unit per product; no variants, suppliers, bulk edit, or barcode workflows |
+| `inventory` | Per-location balance projection, transaction header, append-only signed movements, reservations, stocktakes and threshold-based reorder rules | Receive, issue, adjust, transfer, guided single-location bulk-entry counts, ledger reconciliation, and live advisory replenishment; no camera/barcode scan flow, returns, notifications, or background processing |
+| `imports` | Staged product/opening-stock preview, validation, commit, tenant export | CSV/XLSX with a fixed header/synonym map, not configurable column mapping; max 5 MB/500 rows |
+| `commerce` | Tenant-scoped customer/supplier records, quotes, sales orders, purchase orders, reservations and goods receipts | Customer and supplier soft-archive CRUD; forms support up to five distinct product lines; purchase-order prices, invoices, payments, tax, currency, or returns are absent |
+
+Reporting, subscriptions, integrations, returns, and operational/hosting modules are not yet present. Sales and purchasing are at an early functional-slice stage, not production-ready.
+
+## Data model
+
+```mermaid
+erDiagram
+  ORGANIZATION ||--o{ MEMBERSHIP : has
+  USER ||--o{ MEMBERSHIP : joins
+  ORGANIZATION ||--o{ CATEGORY : defines
+  ORGANIZATION ||--o{ PRODUCT : owns
+  CATEGORY ||--o{ PRODUCT : groups
+  PRODUCT ||--|{ PRODUCT_CODE : identified_by
+  ORGANIZATION ||--o{ PRODUCT_CODE : scopes
+  ORGANIZATION ||--o{ STOCK_LOCATION : operates
+  PRODUCT ||--o{ STOCK_BALANCE : counted_at
+  STOCK_LOCATION ||--o{ STOCK_BALANCE : holds
+  SALES_ORDER ||--o{ STOCK_RESERVATION : reserves
+  PRODUCT ||--o{ STOCK_RESERVATION : reserved
+  STOCK_LOCATION ||--o{ STOCK_RESERVATION : reserved_at
+  QUOTE ||--o| SALES_ORDER : converts_to
+  PURCHASE_ORDER ||--o{ GOODS_RECEIPT : receives
+  ORGANIZATION ||--o{ STOCK_TRANSACTION : owns
+  USER ||--o{ STOCK_TRANSACTION : records
+  STOCK_TRANSACTION ||--|{ STOCK_MOVEMENT : contains
+  PRODUCT ||--o{ STOCK_MOVEMENT : changes
+  STOCK_LOCATION ||--o{ STOCK_MOVEMENT : changes_at
+  STOCK_LOCATION ||--o{ STOCKTAKE : counted_at
+  STOCKTAKE ||--|{ STOCKTAKE_LINE : includes
+  PRODUCT ||--o{ STOCKTAKE_LINE : counted
+  ORGANIZATION ||--o{ IMPORT_BATCH : stages
+  IMPORT_BATCH ||--|{ IMPORT_ROW : previews
+```
+
+`ProductCode` is the single uniqueness domain for a tenant's generated primary identifiers and alternate references. A conditional uniqueness constraint allows at most one primary code per product. The service layer creates a product and its primary code atomically. The database does not enforce cross-table tenant foreign-key consistency for every relationship; write services validate tenant ownership and views derive tenant scope from an active membership. Admin mutation is disabled for catalog models to avoid bypassing these services.
+
+`StockBalance` is a transactionally maintained projection. `StockMovement` stores signed quantity deltas and is treated as append-only by the app; admin cannot add, edit, or delete movements. A transfer creates equal opposite movements for source and destination in one atomic transaction. The database enforces nonnegative balances. Stock history remains when a product is archived.
+
+## Current browser contracts
+
+| Method and path | Capability | Tenant/role rule |
+| --- | --- | --- |
+| `POST /signup/` | Create a user, organization, and owner membership in one transaction | Development only (`DEBUG`); disabled by default and outside development until email verification and abuse controls exist |
+| `POST /organizations/switch/` | Change active organization | Authenticated; target must be an active membership |
+| `/organizations/members/` | Add an existing account by registered email; manage role/active status | Owner/admin only; owners may grant admin, administrators cannot promote users to admin; owner/self access changes are blocked |
+| `/organizations/members/` invite form and `/join/<token>/` | Create and accept one-time invitation link; pending links can be revoked | Owner/admin creates; token is hashed at rest, expires after seven days, accepts once; production acceptance requires sign-in to the matching existing account; development-only new-account acceptance pending verified email; responses use no-store/no-referrer; no outbound email is sent |
+| `GET /catalog/products/` | Search by name or exact primary/alternate code; optionally view archived items | Any active member; organization derived from session membership |
+| `POST /catalog/products/new/` | Create a product, generated/preserved primary code, and alternate references | Owner/admin/manager |
+| `POST /catalog/products/<id>/edit/` | Change product details/add aliases while retaining primary code and old aliases | Owner/admin/manager; tenant-scoped ID |
+| `POST /catalog/products/<id>/archive/`, `/restore/` | Preserve history while hiding/restoring product | Owner/admin/manager; tenant-scoped ID |
+| `POST /catalog/locations/new/` | Add a stock location | Owner/admin/manager |
+| `POST /inventory/new/` | Receive, issue, adjust, or transfer stock | Owner/admin/manager/staff; product/location IDs are tenant-scoped |
+| `/inventory/reorder/`, `/inventory/reorder/new/`, `/inventory/reorder/<id>/edit/` | View advisory replenishment suggestions and configure per-product/location reorder point and target | Any active member may view; owner/admin/manager may configure; read-only, tenant-scoped rules; no automatic stock or PO mutation |
+| `/inventory/stocktakes/`, `/inventory/stocktakes/new/`, `/inventory/stocktakes/<id>/` | Start a location count, record product quantities, review variances, post or cancel | Active staff may start and record counts; owner/admin/manager may post or cancel; counts are tenant-scoped and posting is atomic, ledger-backed, reservation-protected, and rejected if any movement occurred since the snapshot |
+| `POST /imports/` | Stage CSV/XLSX rows for review | Owner/admin/manager; 5 MB, 500 rows |
+| `POST /imports/<uuid>/commit/` | Commit an error-free import and opening balances atomically | Owner/admin/manager; batch scoped to active organization |
+| `GET /imports/export.csv` | Export products, codes, locations, and balances | Any active member; formulas neutralized |
+| `/commerce/customers/` and `/commerce/customers/new/` | Browse/create/edit/archive/restore customers | Read for active members; writes owner/admin/manager |
+| `/commerce/suppliers/` and `/commerce/suppliers/new/` | Browse/create/edit/archive/restore suppliers | Read for active members; writes owner/admin/manager |
+| `/commerce/quotes/` | Browse, create, accept and convert quotes to orders | Read active members; changes owner/admin/manager; quotes never reserve stock until conversion |
+| `/commerce/orders/` | Create/order history/detail, dispatch and cancel | Read active members; create/cancel owner/admin/manager; staff may dispatch; inventory ledger records dispatch |
+| `/commerce/purchases/` | Create draft PO, approve and receive lines | Read active members; create/approve owner/admin/manager; staff may receive only approved PO lines; receipt records inventory receipt |
+
+Forms are the UI contract; no stable external API contract has been published.
+
+## Replenishment rule semantics
+
+- A manager configures a nonnegative reorder point and a strictly higher target for one active product at one active location; only one rule is allowed for that organization/product/location.
+- The current suggestion is calculated on demand: **inventory position = on hand − open reservations + unreceived quantity on approved purchase orders**. Draft POs are excluded because they are not approved commitments. Missing balances count as zero.
+- When inventory position is at or below the reorder point, suggested quantity is target minus inventory position. The page is a deterministic rule calculation, not a forecast, scheduled alert, purchase commitment, or automatic order.
+- A suggestion can prefill a normal draft PO form. The employee still chooses the supplier, reviews/changes quantities, creates the draft and explicitly approves it. No supplier message is sent. Because suggestions can become stale after the page loads, quantities must be reviewed before approval; automatic stale-suggestion enforcement is future work.
+- Rule, product, location, balance, reservation and inbound lookups are scoped to the active organization; rule creation/edit is limited to owner/admin/manager.
+
+## Transaction and idempotency rules
+
+- Resolve organization and actor from authenticated request membership. Do not trust a posted tenant or actor ID.
+- For product writes, validate category ownership, allocate generated codes under a locked per-prefix sequence, and rely on a database uniqueness constraint as the final collision guard.
+- For inventory writes, validate active membership and product/location ownership, sort location IDs before locking balances, check nonnegative result and create balances/movements/transaction within one database transaction.
+- Each stock request carries an organization-scoped UUID idempotency key plus a canonical payload fingerprint. A retry with the same key and payload returns the prior transaction; reuse for a different payload is rejected.
+- Each import commit runs as one database transaction. A failed row or concurrent identifier conflict rolls back the whole batch. The batch becomes completed only after all rows and opening stock movements persist.
+- Import files are not retained. Parsed tenant-bound preview rows and validation errors are persisted until future retention controls are designed. Repeated primary codes group into one product only when product details and aliases match and each row targets a distinct location. Conflicting grouped rows require review; this lets multi-location exports round-trip without merging ambiguous products.
+
+## Next architecture decisions
+
+1. Add user invitations, membership/role administration, account recovery, and rate limiting before multi-user pilots.
+2. Add supplier/customer records with explicit tenant constraints and immutable document snapshots before sales/purchasing work.
+3. Extend commerce to return flows and durable immutable price/currency/tax snapshots; maintain the invariant available stock = on-hand less open reservations.
+4. Revalidate advisory replenishment suggestions at PO approval before generated/assisted draft workflows can be considered fully automated.
+5. Add barcode scanning and bulk count entry to reduce stocktake administration after an approved workflow/UI design is available.
+5. Revisit PostgreSQL row-level security only with a tested connection-pool and transaction-scoped tenant context; current application query scoping remains the primary control.
+6. Specify retention, deletion, export, audit, backups, recovery, and deployment only after hosting and POPIA/legal review.
+7. Keep public signup disabled outside local development until verified email ownership, delivery, and abuse controls are in place.

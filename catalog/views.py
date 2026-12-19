@@ -1,0 +1,120 @@
+from django.contrib import messages
+from django.core.paginator import Paginator
+from django.db import IntegrityError
+from django.shortcuts import get_object_or_404, redirect, render
+from django.views.decorators.http import require_http_methods, require_POST
+from accounts.services import WRITE_ROLES, membership_required
+from inventory.models import StockBalance
+from .forms import CategoryForm, LocationForm, ProductEditForm, ProductForm
+from .models import Category, Product, StockLocation
+from .services import CodeConflict, create_product, search_products, update_product
+
+@membership_required()
+def product_list(request):
+    include_archived = request.GET.get("archived") == "1"
+    query = request.GET.get("q", "")[:120]
+    page = Paginator(search_products(organization=request.membership.organization, query=query, include_archived=include_archived), 50).get_page(request.GET.get("page"))
+    return render(request, "catalog/product_list.html", {"products": page, "page_obj": page, "previous_url": _page_url(request, page, "previous"), "next_url": _page_url(request, page, "next"), "query": query, "include_archived": include_archived})
+
+def _page_url(request, page, direction):
+    if direction == "previous" and not page.has_previous():
+        return ""
+    if direction == "next" and not page.has_next():
+        return ""
+    params = request.GET.copy()
+    params["page"] = page.previous_page_number() if direction == "previous" else page.next_page_number()
+    return f"{request.path}?{params.urlencode()}"
+
+@membership_required(WRITE_ROLES)
+@require_http_methods(["GET", "POST"])
+def category_create(request):
+    form = CategoryForm(request.POST or None)
+    if request.method == "POST" and form.is_valid():
+        category = form.save(commit=False)
+        category.organization = request.membership.organization
+        try:
+            category.save()
+        except IntegrityError:
+            form.add_error(None, "A category with that name or code prefix already exists.")
+        else:
+            messages.success(request, "Category created.")
+            return redirect("product_list")
+    return render(request, "catalog/category_form.html", {"form": form})
+
+@membership_required(WRITE_ROLES)
+@require_http_methods(["GET", "POST"])
+def product_create(request):
+    form = ProductForm(request.POST or None, organization=request.membership.organization)
+    if request.method == "POST" and form.is_valid():
+        data = form.cleaned_data
+        try:
+            product = create_product(organization=request.membership.organization, actor=request.user, category=data["category"], name=data["name"], existing_code=data["existing_code"], alternate_codes=data["alternate_codes"], unit=data["unit"], description=data["description"])
+        except (CodeConflict, IntegrityError) as error:
+            form.add_error(None, str(error))
+        else:
+            messages.success(request, f"{product.name} created with code {product.primary_code}.")
+            return redirect("product_list")
+    return render(request, "catalog/product_form.html", {"form": form})
+
+@membership_required()
+def product_detail(request, product_id):
+    organization = request.membership.organization
+    product = get_object_or_404(Product.objects.filter(organization=organization).prefetch_related("codes"), pk=product_id)
+    balances = StockBalance.objects.filter(organization=organization, product=product).select_related("location")
+    return render(request, "catalog/product_detail.html", {"product": product, "balances": balances})
+
+@membership_required(WRITE_ROLES)
+@require_http_methods(["GET", "POST"])
+def product_edit(request, product_id):
+    organization = request.membership.organization
+    product = get_object_or_404(Product.objects.filter(organization=organization).prefetch_related("codes"), pk=product_id)
+    form = ProductEditForm(request.POST or None, organization=organization, product=product)
+    if request.method == "POST" and form.is_valid():
+        data = form.cleaned_data
+        try:
+            update_product(organization=organization, actor=request.user, product=product, category=data["category"], name=data["name"], alternate_codes=data["alternate_codes"], unit=data["unit"], description=data["description"])
+        except (CodeConflict, IntegrityError, ValueError) as error:
+            form.add_error(None, str(error))
+        else:
+            messages.success(request, "Product details saved. Its primary code remains unchanged.")
+            return redirect("product_detail", product_id=product.pk)
+    return render(request, "catalog/product_edit.html", {"form": form, "product": product})
+
+@membership_required(WRITE_ROLES)
+@require_POST
+def product_archive(request, product_id):
+    product = get_object_or_404(Product, organization=request.membership.organization, pk=product_id)
+    product.is_archived = True
+    product.save(update_fields=("is_archived", "updated_at"))
+    messages.success(request, "Product archived. Its codes and history remain available.")
+    return redirect("product_list")
+
+@membership_required(WRITE_ROLES)
+@require_POST
+def product_restore(request, product_id):
+    product = get_object_or_404(Product, organization=request.membership.organization, pk=product_id)
+    product.is_archived = False
+    product.save(update_fields=("is_archived", "updated_at"))
+    messages.success(request, "Product restored to the active catalogue.")
+    return redirect("product_detail", product_id=product.pk)
+
+@membership_required(WRITE_ROLES)
+@require_http_methods(["GET", "POST"])
+def location_create(request):
+    form = LocationForm(request.POST or None)
+    if request.method == "POST" and form.is_valid():
+        location = form.save(commit=False)
+        location.organization = request.membership.organization
+        try:
+            location.save()
+        except IntegrityError:
+            form.add_error(None, "A location with that code already exists.")
+        else:
+            messages.success(request, "Stock location created.")
+            return redirect("location_list")
+    return render(request, "catalog/location_form.html", {"form": form})
+
+@membership_required()
+def location_list(request):
+    locations = StockLocation.objects.filter(organization=request.membership.organization, is_active=True)
+    return render(request, "catalog/location_list.html", {"locations": locations})
