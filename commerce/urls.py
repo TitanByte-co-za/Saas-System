@@ -3,6 +3,7 @@ from . import views
 from .models import Party
 
 urlpatterns = [
+ path("reports/",views.operations_report,name="operations_report"),
  path("customers/",views.party_list,{"kind":Party.Kind.CUSTOMER},name="customer_list"),
  path("customers/new/",views.party_create,{"kind":Party.Kind.CUSTOMER},name="customer_create"),
  path("customers/<int:party_id>/edit/",views.party_edit,{"kind":Party.Kind.CUSTOMER},name="customer_edit"),

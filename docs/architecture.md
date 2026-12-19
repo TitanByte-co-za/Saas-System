@@ -14,9 +14,9 @@ Hosted databases are PostgreSQL. SQLite is supported for local development and f
 | `catalog` | Categories, stable products, unified primary/alternate identifiers, locations | One unit per product; no variants, suppliers, bulk edit, or barcode workflows |
 | `inventory` | Per-location balance projection, transaction header, append-only signed movements, reservations, stocktakes and threshold-based reorder rules | Receive, issue, adjust, transfer, guided single-location bulk-entry counts, ledger reconciliation, and live advisory replenishment; no camera/barcode scan flow, returns, notifications, or background processing |
 | `imports` | Staged product/opening-stock preview, validation, commit, tenant export | CSV/XLSX with a fixed header/synonym map, not configurable column mapping; max 5 MB/500 rows |
-| `commerce` | Tenant-scoped customer/supplier records, quotes, sales orders, purchase orders, reservations and goods receipts | Customer and supplier soft-archive CRUD; forms support up to five distinct product lines; purchase-order prices, invoices, payments, tax, currency, or returns are absent |
+| `commerce` | Tenant-scoped customer/supplier records, quotes, sales orders, purchase orders, reservations, goods receipts, and a live operations report | Customer and supplier soft-archive CRUD; forms support up to five distinct product lines; purchase-order prices, invoices, payments, tax, currency, or returns are absent; order values are not invoiced revenue |
 
-Reporting, subscriptions, integrations, returns, and operational/hosting modules are not yet present. Sales and purchasing are at an early functional-slice stage, not production-ready.
+An initial live operations report exists inside commerce; accounting-grade reporting, subscriptions, integrations, returns, and operational/hosting modules are not yet present. Sales and purchasing are at an early functional-slice stage, not production-ready.
 
 ## Data model
 
@@ -75,6 +75,7 @@ erDiagram
 | `/commerce/customers/` and `/commerce/customers/new/` | Browse/create/edit/archive/restore customers | Read for active members; writes owner/admin/manager |
 | `/commerce/suppliers/` and `/commerce/suppliers/new/` | Browse/create/edit/archive/restore suppliers | Read for active members; writes owner/admin/manager |
 | `/commerce/quotes/` | Browse, create, accept and convert quotes to orders | Read active members; changes owner/admin/manager; quotes never reserve stock until conversion |
+| `GET /commerce/reports/` | Review current stock by location, recent movements, quote counts, sales order values by current status and approved inbound quantities | Any active member; organization-scoped; date windows limited to 7, 30 or 90 days; no accounting, tax, cost, or currency claims |
 | `/commerce/orders/` | Create/order history/detail, dispatch and cancel | Read active members; create/cancel owner/admin/manager; staff may dispatch; inventory ledger records dispatch |
 | `/commerce/purchases/` | Create draft PO, approve and receive lines | Read active members; create/approve owner/admin/manager; staff may receive only approved PO lines; receipt records inventory receipt |
 

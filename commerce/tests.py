@@ -14,6 +14,7 @@ from inventory.services import InsufficientStock, apply_stock_transaction
 from .models import Party, PurchaseOrder, PurchaseOrderLine, Quote, SalesOrder
 from .services import (CommerceError, approve_purchase_order, cancel_order, create_order,
                        dispatch_order, receive_purchase_order, create_quote, accept_quote, convert_quote_to_order)
+from .reporting import operational_report
 
 class CommerceWorkflowTests(TestCase):
     def setUp(self):
@@ -67,6 +68,35 @@ class CommerceWorkflowTests(TestCase):
     def test_amounts_are_bounded_by_decimal_storage_precision(self):
         with self.assertRaises(CommerceError): self.order("1000000000000000")
         with self.assertRaises(CommerceError): create_quote(organization=self.org,actor=self.user,customer=self.customer,lines=[(self.product.pk,"1","10000000000000000.00")])
+
+    def test_operations_report_is_tenant_scoped_and_uses_live_operational_data(self):
+        order=self.order(2)
+        quote=create_quote(organization=self.org,actor=self.user,customer=self.customer,lines=[(self.product.pk,"1","3.00")])
+        from .services import create_purchase_order
+        po=create_purchase_order(organization=self.org,actor=self.user,supplier=self.supplier,location=self.location,lines=[(self.product.pk,"4")])
+        approve_purchase_order(organization=self.org,actor=self.user,order=po)
+        foreign=Organization.objects.create(name="Other report tenant")
+        other_user=User.objects.create_user(username="report-other",password="test-pass-12345")
+        Membership.objects.create(user=other_user,organization=foreign,role=Membership.Role.OWNER)
+        other_location=StockLocation.objects.create(organization=foreign,name="Private location",code="PRIVATE")
+        other_category=Category.objects.create(organization=foreign,name="Other",code_prefix="OTH")
+        other_product=create_product(organization=foreign,actor=other_user,category=other_category,name="Other item")
+        apply_stock_transaction(organization=foreign,actor=other_user,product_id=other_product.pk,kind="receive",changes=[(other_location,Decimal("900"))],reason="Private",idempotency_key=uuid.uuid4())
+        report=operational_report(self.org,7)
+        self.assertEqual(report["order_count"],1)
+        self.assertEqual(report["order_totals"]["open"],Decimal("5.00"))
+        self.assertEqual(report["quote_status"],[{"status":"draft","count":1}])
+        self.assertEqual([row["location"].name for row in report["locations"]],["Main"])
+        self.assertEqual(report["locations"][0]["on_hand"],Decimal("10.000"))
+        self.assertEqual(report["movement_summary"][0]["net_quantity"],Decimal("10.000"))
+        self.assertEqual(report["approved_po_count"],1)
+        self.assertEqual(report["approved_inbound_quantity"],Decimal("4.000"))
+        self.client.force_login(self.user)
+        response=self.client.get(reverse("operations_report"),{"days":"7"})
+        self.assertEqual(response.status_code,200)
+        self.assertEqual(response.context["days"],7)
+        self.assertEqual(response.context["order_count"],1)
+        self.assertEqual(self.client.get(reverse("operations_report"),{"days":"999"}).context["days"],30)
 
     def test_cross_tenant_customer_and_member_are_denied(self):
         foreign=Party.objects.create(organization=Organization.objects.create(name="Foreign"),kind=Party.Kind.CUSTOMER,name="Foreign")

@@ -213,3 +213,10 @@ def purchase_order_receive(request,order_id,line_id):
         except (CommerceError,InsufficientStock) as exc: form.add_error(None,str(exc))
         else: messages.success(request,"Goods receipt recorded in stock history."); return redirect("purchase_order_list")
     return render(request,"commerce/receive_form.html",{"form":form,"order":order,"line":line})
+
+@membership_required()
+def operations_report(request):
+    from .reporting import operational_report
+    days_raw=request.GET.get("days","30")
+    days=int(days_raw) if days_raw in ("7","30","90") else 30
+    return render(request,"commerce/operations_report.html",operational_report(request.membership.organization,days))

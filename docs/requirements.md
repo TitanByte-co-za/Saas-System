@@ -14,7 +14,7 @@ Source material: `TitanByte_StockSystem_Autonomous_Master_Prompt` and `TitanByte
 | P-06 | Sales, purchasing, fulfillment, returns and correct inventory effects | Partial: tenant-scoped customer/supplier CRUD, quotes, internal quote acceptance/conversion, sales orders, reservations, partial dispatch, PO approval and idempotent partial receipt; returns, invoices, payments, tax, currency and immutable commercial document snapshots remain |
 | P-07 | Accessible, responsive workflows; SHA-LIA owns visual design | Provisional responsive UI; formal accessibility/usability audit and design handoff pending |
 | P-08 | Monthly subscriptions and configurable entitlements | Later; no prices/provider/live charges approved |
-| P-09 | Privacy, auditability, backup/recovery, observability, maintainability | Partial: initial audit ledger and Django security defaults; backup/recovery, observability, retention, privacy and production hardening remain |
+| P-09 | Privacy, auditability, backup/recovery, observability, maintainability | Partial: initial audit ledger, tenant-scoped operational reports, and Django security defaults; accounting reports, backup/recovery, observability, retention, privacy and production hardening remain |
 | P-10 | Consider POPIA and applicable tax/invoicing requirements | Open professional review; no legal/accounting claims made |
 
 ## Confirmed stock code behavior

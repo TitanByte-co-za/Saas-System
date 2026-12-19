@@ -23,6 +23,7 @@ Repository started with a README only. Product docs were inspected and are prese
 - Added tenant-scoped supplier and customer list/create/edit/archive/restore screens. Purchase order setup now works in a fresh workspace; archived records remain available for historical documents. Party names are case-insensitively unique in the database, and the migration stops with a clear error if legacy case variants must be resolved before applying it.
 - Added configurable per-product/per-location reorder rules with reorder point and target levels. A live replenishment view and dashboard count calculate inventory position as on-hand minus open reservations plus unreceived quantities on approved purchase orders. Suggestions can prefill a draft PO for review; drafts and recommendations never change stock, approve POs or contact suppliers.
 - Added a guided single-location stocktake workflow with one-page bulk count entry and partial saves. Starting a count snapshots expected quantities for active products; staff record physical counts; managers can post or cancel. Posting locks affected balances, rejects any stock movement since the snapshot, verifies quantities again, protects open reservations, and atomically records non-zero differences through the existing idempotent stock ledger. Camera/barcode scanning and offline capture remain absent.
+- Added a tenant-scoped operations report with 7/30/90-day windows: current on-hand/available stock by location, movement totals, quote counts, current sales order values/status, approved inbound quantities and replenishment flags. Order amounts are not accounting revenue; the system still has no currency, tax, cost, invoicing or payments model.
 - Added PostgreSQL and SQLite tests for reorder thresholds, no-balance handling, reservation/inbound arithmetic, draft-vs-approved PO handling, partial receipts, tenant/role filtering, supplier-to-receipt workflow, case-insensitive party uniqueness, and recommendation-to-draft prefill.
 - Added owner/admin membership management for existing accounts, with role boundaries, deactivation/reactivation, tenant scoping, and guardrails that protect owner and self access. Added one-time, seven-day invitation links with role checks, email matching for existing accounts, revocation/acceptance row locks, token hashing, and no-store/no-referrer response headers. Link sharing is manual; the app does not send email. New account creation from an invite is development-only until verified email is available; production invitees must use an existing account.
 - Added database-backed login failure throttling: 15 failed attempts per identifier or 100 per client address over 15 minutes return HTTP 429; stored identifiers are keyed hashes and old records are pruned on later login POSTs. This is best-effort under concurrent requests and needs deployment proxy review.
@@ -42,7 +43,7 @@ Repository started with a README only. Product docs were inspected and are prese
 
 ## Not implemented / known blockers
 
-- Returns, invoices, payments, tax/currency configuration, immutable commercial document snapshots/numbering, analytics/reporting, subscriptions, integrations, and advanced modules. Stocktaking is currently single-location and has no scanner or offline workflow.
+- Returns, invoices, payments, tax/currency configuration, immutable commercial document snapshots/numbering, accounting reports, forecast/alert automation, subscriptions, integrations, and advanced modules. Stocktaking is currently single-location and has no scanner or offline workflow.
 - Quote, purchase and sales entry support up to five distinct product lines. Reorder suggestions are rule-based snapshots, not forecasts or scheduled alerts; draft PO approvals do not automatically revalidate a suggestion. No quote/PO PDF or customer communication is implemented.
 - Import currently assumes fixed/common column headers, requires categories and locations to exist, and supports at most 500 rows/5 MB. It is not a general-purpose migration or field-mapping engine.
 - SHA-LIA visual assets are not present; current styling is provisional.
@@ -53,18 +54,18 @@ Repository started with a README only. Product docs were inspected and are prese
 
 ## Exact next actions
 
-1. Add bulk/scanner-assisted stocktake entry and a deliberate recount workflow for stale sessions.
+1. Add camera/barcode-assisted stocktake entry and a deliberate recount workflow for stale sessions.
 2. Add verified email, account recovery, and safe supplier/customer communication only after provider configuration and privacy review.
-3. Add returns, commercial document snapshots, and data-backed reports; distinguish fulfilled sales demand from other stock issues.
+3. Add returns and commercial document snapshots; distinguish fulfilled sales demand from other stock issues in deeper business reports.
 4. Expand database-enforced tenant consistency where supported; add stale reorder-approval controls and test them under PostgreSQL.
 5. Complete accessibility/usability, backup/restore, monitoring, load and deployment readiness work after hosting is selected; keep production and live billing disabled until explicitly authorized.
 
 ## Validation log
 
 - `python3 -m venv .venv && .venv/bin/python -m pip install -r requirements.txt` — passed at initial setup.
-- `DJANGO_DEBUG=1 .venv/bin/python manage.py test --verbosity 1` using SQLite — passed 77 tests, four PostgreSQL-specific locking/concurrency tests skipped.
+- `DJANGO_DEBUG=1 .venv/bin/python manage.py test --verbosity 1` using SQLite — passed 78 tests, four PostgreSQL-specific locking/concurrency tests skipped.
 - `DJANGO_DEBUG=1 DATABASE_URL=postgresql://…@127.0.0.1:55432/stocksystem DATABASE_SSLMODE=disable .venv/bin/python manage.py migrate --noinput` using an ephemeral PostgreSQL 17 container — all migrations applied.
-- Same ephemeral PostgreSQL 17 configuration with `manage.py test --verbosity 1` — passed all 77 tests, including concurrent stock issue, concurrent idempotent stock replay, concurrent order reservations, concurrent single-post stocktake, quote/order/dispatch UI journey, fresh-tenant supplier-to-receipt flow, multi-line quote/PO creation, reorder availability/reservation/approved-inbound calculations, case-insensitive party uniqueness, recommendation-to-draft prefill, malformed stocktake input, bulk count saves, and atomic/stale-count/UI workflows. Container stopped and removed after validation.
+- Same ephemeral PostgreSQL 17 configuration with `manage.py test --verbosity 1` — passed all 78 tests, including concurrent stock issue, concurrent idempotent stock replay, concurrent order reservations, concurrent single-post stocktake, tenant-scoped operations report, quote/order/dispatch UI journey, fresh-tenant supplier-to-receipt flow, multi-line quote/PO creation, reorder availability/reservation/approved-inbound calculations, case-insensitive party uniqueness, recommendation-to-draft prefill, malformed stocktake input, bulk count saves, and atomic/stale-count/UI workflows. Container stopped and removed after validation.
 - `DJANGO_DEBUG=1 .venv/bin/python manage.py check`, `makemigrations --check --dry-run`, and `git diff --check` — passed.
 - `.audit-venv/bin/pip-audit --cache-dir .cache/pip-audit -r requirements.txt` — passed: no known vulnerabilities in declared dependencies at scan time.
 - `DJANGO_DEBUG=0 ... manage.py check --deploy` with a non-production placeholder secret and PostgreSQL-shaped config — only expected HSTS warning because no approved HTTPS domain/host policy exists.
