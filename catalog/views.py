@@ -2,8 +2,11 @@ from django.contrib import messages
 from django.core.exceptions import ValidationError
 from django.core.paginator import Paginator
 from django.db import IntegrityError
+from django.http import Http404
 from django.shortcuts import get_object_or_404, redirect, render
-from django.views.decorators.http import require_http_methods, require_POST
+from django.views.decorators.cache import never_cache
+from django.views.decorators.http import require_GET, require_http_methods, require_POST
+import segno
 from accounts.services import WRITE_ROLES, membership_required
 from inventory.services import stock_availability_queryset
 from .forms import BulkProductEditForm, CategoryForm, LocationForm, ProductEditForm, ProductForm
@@ -16,6 +19,37 @@ def product_list(request):
     query = request.GET.get("q", "")[:120]
     page = Paginator(search_products(organization=request.membership.organization, query=query, include_archived=include_archived), 50).get_page(request.GET.get("page"))
     return render(request, "catalog/product_list.html", {"products": page, "page_obj": page, "previous_url": _page_url(request, page, "previous"), "next_url": _page_url(request, page, "next"), "query": query, "include_archived": include_archived, "can_edit": request.membership.role in WRITE_ROLES})
+
+@membership_required()
+def product_label_select(request):
+    """Choose up to 50 active tenant products for a printable label sheet."""
+    query=request.GET.get("q","")[:120]
+    page=Paginator(search_products(organization=request.membership.organization,query=query,include_archived=False),50).get_page(request.GET.get("page"))
+    return render(request,"catalog/product_label_select.html",{
+        "products":page,"page_obj":page,"query":query,
+        "previous_url":_page_url(request,page,"previous"),"next_url":_page_url(request,page,"next"),
+    })
+
+@membership_required()
+@never_cache
+@require_GET
+def product_labels(request):
+    """Render tenant-scoped active-product labels without changing application data."""
+    raw_ids=request.GET.getlist("product")
+    if not raw_ids or len(raw_ids)>50 or any(not value.isdecimal() or len(value)>12 for value in raw_ids):
+        raise Http404
+    product_ids=list(dict.fromkeys(int(value) for value in raw_ids))
+    organization=request.membership.organization
+    products=list(Product.objects.filter(organization=organization,is_archived=False,pk__in=product_ids).order_by("pk"))
+    if len(products)!=len(product_ids):
+        raise Http404
+    labels=[]
+    for product in products:
+        qr=segno.make_qr(product.primary_code, error="m")
+        labels.append({"product":product,"qr_data_uri":qr.svg_data_uri(scale=4,border=2)})
+    response=render(request,"catalog/product_labels.html",{"labels":labels})
+    response["Cache-Control"]="private, no-store"
+    return response
 
 @membership_required(WRITE_ROLES)
 @require_POST

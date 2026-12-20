@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% block title %}Printable product labels · StockSystem{% endblock %}
+{% block content %}
+<style>
+.label-actions { margin-bottom: 1rem; }
+.product-label-sheet { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8mm; }
+.product-label { min-height: 44mm; border: 1px solid #777; border-radius: 4px; padding: 4mm; display: flex; align-items: center; gap: 4mm; break-inside: avoid; }
+.product-label img { width: 28mm; height: 28mm; flex: 0 0 28mm; }
+.product-label h2 { font-size: 12pt; margin: 0 0 2mm; overflow-wrap: anywhere; }
+.product-label code { font-size: 10pt; overflow-wrap: anywhere; }
+@media print {
+  @page { size: A4; margin: 10mm; }
+  body { background: #fff !important; color: #000 !important; }
+  .topbar, footer, .label-actions { display: none !important; }
+  .page-heading { margin: 0 0 6mm; }
+  .product-label-sheet { gap: 4mm; }
+  .product-label { min-height: 38mm; border-color: #555; border-radius: 0; }
+}
+@media (max-width: 700px) { .product-label-sheet { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+</style>
+<div class="page-heading"><div><p class="eyebrow">CATALOGUE</p><h1>Printable product labels</h1><p class="muted">Each QR code encodes the exact primary stock code shown below it.</p></div></div>
+<div class="actions label-actions"><button class="button" type="button" onclick="window.print()">Print labels or save as PDF</button><a class="button secondary" href="{% url 'product_label_select' %}">Choose different products</a></div>
+<section class="product-label-sheet" aria-label="Product labels">
+{% for label in labels %}<article class="product-label"><img src="{{ label.qr_data_uri }}" alt="QR code for {{ label.product.primary_code }}"><div><h2>{{ label.product.name }}</h2><code>{{ label.product.primary_code }}</code></div></article>{% endfor %}
+</section>
+{% endblock %}

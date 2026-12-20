@@ -2,6 +2,7 @@ from django.contrib.auth.models import User
 from django.db import IntegrityError, transaction
 from decimal import Decimal
 import uuid
+from unittest.mock import patch
 from django.test import TestCase
 from django.urls import reverse
 from accounts.models import Membership, Organization
@@ -60,6 +61,49 @@ class CatalogTests(TestCase):
         self.assertEqual(response.status_code, 404)
         response = self.client.get(reverse("product_list"), {"q": "PRIVATE1"})
         self.assertNotContains(response, "Private Part")
+
+    def test_product_label_selection_and_render_are_tenant_scoped_and_read_only(self):
+        from inventory.models import StockBalance, StockTransaction
+        import segno
+        own=create_product(organization=self.organization,actor=self.user,category=self.category,
+            name="Oil Filter",existing_code="LABEL-01")
+        second=create_product(organization=self.organization,actor=self.user,category=self.category,
+            name="Air Filter",existing_code="LABEL-02")
+        other=Organization.objects.create(name="Beta")
+        other_user=User.objects.create_user(username="label-beta",password="test-pass-12345")
+        Membership.objects.create(user=other_user,organization=other,role=Membership.Role.OWNER)
+        other_category=Category.objects.create(organization=other,name="Filters",code_prefix="BET")
+        private=create_product(organization=other,actor=other_user,category=other_category,
+            name="Private label",existing_code="PRIVATE-QR")
+        archived=create_product(organization=self.organization,actor=self.user,category=self.category,
+            name="Archived label",existing_code="ARCHIVE-QR")
+        archived.is_archived=True
+        archived.save(update_fields=("is_archived","updated_at"))
+        self.client.force_login(self.user)
+
+        picker=self.client.get(reverse("product_label_select"))
+        self.assertContains(picker,"Oil Filter")
+        self.assertNotContains(picker,"Private label")
+        self.assertNotContains(picker,"Archived label")
+        self.assertEqual(self.client.get(reverse("product_labels"),{"product":archived.pk}).status_code,404)
+        self.assertEqual(self.client.get(reverse("product_labels"),{"product":private.pk}).status_code,404)
+
+        before=(Product.objects.count(),ProductCode.objects.count(),StockBalance.objects.count(),
+            StockTransaction.objects.count(),own.updated_at,second.updated_at)
+        with patch("catalog.views.segno.make_qr",wraps=segno.make_qr) as make_qr:
+            response=self.client.get(reverse("product_labels"),{"product":[str(own.pk),str(second.pk)]})
+        self.assertEqual(response.status_code,200)
+        self.assertEqual([call.args[0] for call in make_qr.call_args_list],["LABEL-01","LABEL-02"])
+        self.assertContains(response,"data:image/svg+xml")
+        self.assertContains(response,"Oil Filter")
+        self.assertContains(response,"LABEL-01")
+        self.assertContains(response,"Air Filter")
+        self.assertContains(response,"LABEL-02")
+        self.assertIn("no-store",response["Cache-Control"])
+        after=(Product.objects.count(),ProductCode.objects.count(),StockBalance.objects.count(),
+            StockTransaction.objects.count(),Product.objects.get(pk=own.pk).updated_at,
+            Product.objects.get(pk=second.pk).updated_at)
+        self.assertEqual(after,before)
 
     def test_product_detail_shows_reserved_and_available_stock_per_recorded_location(self):
         from commerce.models import Party

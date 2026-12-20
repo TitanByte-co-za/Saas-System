@@ -3,7 +3,7 @@
 {% block content %}
 <div class="page-heading">
   <div><p class="eyebrow">CATALOGUE</p><h1>{% if include_archived %}Archived products{% else %}Products{% endif %}</h1><p class="muted">Search product names and stock codes.</p></div>
-  <div class="actions">{% if include_archived %}<a class="button secondary" href="{% url 'product_list' %}">Active catalogue</a>{% else %}<a class="button secondary" href="{% url 'product_list' %}?archived=1">Archived products</a>{% endif %}<a class="button" href="{% url 'product_create' %}">Add product</a></div>
+  <div class="actions">{% if include_archived %}<a class="button secondary" href="{% url 'product_list' %}">Active catalogue</a>{% else %}<a class="button secondary" href="{% url 'product_list' %}?archived=1">Archived products</a><a class="button secondary" href="{% url 'product_label_select' %}">Print labels</a>{% endif %}<a class="button" href="{% url 'product_create' %}">Add product</a></div>
 </div>
 <form method="get" class="search-form">{% if include_archived %}<input type="hidden" name="archived" value="1">{% endif %}<label class="visually-hidden" for="q">Search products</label><input id="q" name="q" value="{{ query }}" placeholder="Name or stock code"><button class="button secondary">Search</button>{% if query %}<a href="{% url 'product_list' %}{% if include_archived %}?archived=1{% endif %}">Clear</a>{% endif %}</form>
 <section class="panel table-panel">

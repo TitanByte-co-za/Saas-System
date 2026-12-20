@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% block title %}Print product labels · StockSystem{% endblock %}
+{% block content %}
+<div class="page-heading"><div><p class="eyebrow">CATALOGUE</p><h1>Print product labels</h1><p class="muted">Select up to 50 active products on this page. Each QR code contains the product's exact primary stock code.</p></div><div class="actions"><a class="button secondary" href="{% url 'product_list' %}">Back to products</a></div></div>
+<form method="get" class="search-form"><label class="visually-hidden" for="q">Search active products</label><input id="q" name="q" value="{{ query }}" placeholder="Name or stock code"><button class="button secondary">Search</button>{% if query %}<a href="{% url 'product_label_select' %}">Clear</a>{% endif %}</form>
+<section class="panel table-panel">
+{% if products %}
+<form method="get" action="{% url 'product_labels' %}">
+<div class="table-scroll"><table><thead><tr><th><span class="visually-hidden">Select</span></th><th>Product</th><th>Stock code</th><th>Category</th><th>Unit</th></tr></thead><tbody>
+{% for product in products %}<tr><td><label class="visually-hidden" for="label-product-{{ product.pk }}">Select {{ product.name }}</label><input id="label-product-{{ product.pk }}" type="checkbox" name="product" value="{{ product.pk }}"></td><td>{{ product.name }}</td><td><code>{{ product.primary_code }}</code></td><td>{{ product.category.name }}</td><td>{{ product.unit }}</td></tr>{% endfor %}
+</tbody></table></div>
+<div class="actions bulk-actions"><button class="button" type="submit">Create printable labels</button><span class="muted">Choose at least one product. Archived products are not available for new labels.</span></div>
+</form>
+{% else %}<div class="empty-state"><h2>No matching active products</h2><p>Try a different search or return to the catalogue.</p><a class="button secondary" href="{% url 'product_list' %}">View products</a></div>{% endif %}
+</section>
+{% include "pagination.html" with page=page_obj label="Active products" previous_url=previous_url next_url=next_url %}
+{% endblock %}
