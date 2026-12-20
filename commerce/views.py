@@ -2,6 +2,7 @@ from django.contrib import messages
 from django.core.paginator import Paginator
 from django.db import IntegrityError
 from django.http import HttpResponse
+from django.db.models import Q
 from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_http_methods, require_POST
@@ -15,14 +16,29 @@ from .services import CommerceError, create_order, cancel_order, dispatch_order,
 def _party_urls(kind):
     return ("customer_list", "customer_create", "customer_edit") if kind == Party.Kind.CUSTOMER else ("supplier_list", "supplier_create", "supplier_edit")
 
+def _page_links(request,page):
+    links=[]
+    for direction in ("previous","next"):
+        if (direction=="previous" and not page.has_previous()) or (direction=="next" and not page.has_next()):
+            links.append(""); continue
+        params=request.GET.copy()
+        params["page"]=page.previous_page_number() if direction=="previous" else page.next_page_number()
+        links.append(f"{request.path}?{params.urlencode()}")
+    return links
+
 @membership_required()
 def party_list(request,kind):
     if kind not in Party.Kind.values:
         from django.http import Http404
         raise Http404
     name,create_name,_=_party_urls(kind)
-    parties=Party.objects.filter(organization=request.membership.organization,kind=kind).order_by("is_archived","name")
-    return render(request,"commerce/party_list.html",{"parties":parties,"kind":kind,"title":"Customers" if kind==Party.Kind.CUSTOMER else "Suppliers","create_url":create_name})
+    query=request.GET.get("q","")[:120]
+    parties=Party.objects.filter(organization=request.membership.organization,kind=kind)
+    if query:
+        parties=parties.filter(Q(name__icontains=query)|Q(email__icontains=query)|Q(phone__icontains=query))
+    page=Paginator(parties.order_by("is_archived","name","pk"),50).get_page(request.GET.get("page"))
+    previous_url,next_url=_page_links(request,page)
+    return render(request,"commerce/party_list.html",{"parties":page,"page_obj":page,"previous_url":previous_url,"next_url":next_url,"query":query,"kind":kind,"title":"Customers" if kind==Party.Kind.CUSTOMER else "Suppliers","create_url":create_name})
 
 @membership_required()
 def party_export(request,kind):
@@ -155,7 +171,8 @@ def party_restore(request,kind,party_id):
 def order_list(request):
     qs=SalesOrder.objects.filter(organization=request.membership.organization).select_related("customer","location").order_by("-created_at")
     page=Paginator(qs,50).get_page(request.GET.get("page"))
-    return render(request,"commerce/order_list.html",{"orders":page})
+    previous_url,next_url=_page_links(request,page)
+    return render(request,"commerce/order_list.html",{"orders":page,"page_obj":page,"previous_url":previous_url,"next_url":next_url})
 
 @membership_required(WRITE_ROLES)
 @require_http_methods(["GET","POST"])
@@ -229,7 +246,9 @@ def order_cancel(request,order_id):
 @membership_required()
 def quote_list(request):
     quotes=Quote.objects.filter(organization=request.membership.organization).select_related("customer").order_by("-created_at")
-    return render(request,"commerce/quote_list.html",{"quotes":quotes})
+    page=Paginator(quotes,50).get_page(request.GET.get("page"))
+    previous_url,next_url=_page_links(request,page)
+    return render(request,"commerce/quote_list.html",{"quotes":page,"page_obj":page,"previous_url":previous_url,"next_url":next_url})
 
 @membership_required(WRITE_ROLES)
 @require_http_methods(["GET","POST"])
@@ -274,7 +293,9 @@ def quote_convert(request,quote_id):
 @membership_required()
 def purchase_order_list(request):
     orders=PurchaseOrder.objects.filter(organization=request.membership.organization).select_related("supplier","location").prefetch_related("lines__product").order_by("-created_at")
-    return render(request,"commerce/purchase_order_list.html",{"orders":orders})
+    page=Paginator(orders,50).get_page(request.GET.get("page"))
+    previous_url,next_url=_page_links(request,page)
+    return render(request,"commerce/purchase_order_list.html",{"orders":page,"page_obj":page,"previous_url":previous_url,"next_url":next_url})
 
 @membership_required(WRITE_ROLES)
 @require_POST
@@ -388,8 +409,10 @@ def operations_report_export(request):
 @membership_required()
 def sales_return_list(request):
     from .models import SalesReturn
-    rows=SalesReturn.objects.filter(organization=request.membership.organization).select_related("order__customer","created_by","reviewed_by")[:100]
-    return render(request,"commerce/sales_return_list.html",{"returns":rows})
+    rows=SalesReturn.objects.filter(organization=request.membership.organization).select_related("order__customer","created_by","reviewed_by").order_by("-created_at","-pk")
+    page=Paginator(rows,50).get_page(request.GET.get("page"))
+    previous_url,next_url=_page_links(request,page)
+    return render(request,"commerce/sales_return_list.html",{"returns":page,"page_obj":page,"previous_url":previous_url,"next_url":next_url})
 
 @membership_required(STOCK_ROLES)
 @require_http_methods(["GET","POST"])

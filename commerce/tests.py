@@ -285,6 +285,18 @@ class CommerceWorkflowTests(TestCase):
             with transaction.atomic():
                 Party.objects.create(organization=self.org,kind=Party.Kind.SUPPLIER,name="parts co")
 
+    def test_customer_directory_search_and_pagination_are_tenant_scoped(self):
+        for index in range(51):
+            Party.objects.create(organization=self.org,kind=Party.Kind.CUSTOMER,name=f"Account {index:02d}")
+        self.client.force_login(self.user)
+        first=self.client.get(reverse("customer_list"))
+        self.assertEqual(len(first.context["parties"]),50)
+        self.assertIn("page=2",first.context["next_url"])
+        second=self.client.get(reverse("customer_list"),{"page":"2"})
+        self.assertEqual(len(second.context["parties"]),2)
+        response=self.client.get(reverse("customer_list"),{"q":"Customer"})
+        self.assertEqual([party.name for party in response.context["parties"]],["Customer"])
+
     def test_party_directory_export_is_tenant_scoped_includes_archived_and_neutralizes_formulas(self):
         archived=Party.objects.create(organization=self.org,kind=Party.Kind.SUPPLIER,name="=WEBSERVICE(1)",email="+vendor@example.test",phone="@contact")
         archived.is_archived=True; archived.save(update_fields=("is_archived",))
