@@ -17,6 +17,7 @@ Repository started with a README only. Product docs were inspected and are prese
 - Implemented staged CSV/XLSX product/opening-stock preview and all-or-nothing commit, plus tenant-scoped CSV export with spreadsheet formula neutralization.
 - Added in-preview correction for staged import rows. Managers can fix catalog, code, location or quantity values without re-uploading the file; each edit revalidates the complete batch, original invalid field text is preserved until explicitly changed, archive aliases map safely in the editor, and legacy invalid previews without original text require a fresh upload. All-or-nothing commit and completed-batch immutability remain enforced.
 - Added optional exact source-column mapping for CSV/XLSX imports. Customers can map unfamiliar column labels to supported product fields while standard aliases continue to work; missing or reused source headers are rejected before a batch is staged. Complex duplicate review remains open.
+- Rejected mappings that reuse a standard-alias column for a second field, while allowing explicit mapping of previously unfamiliar headers; the full SQLite suite now passes 112 tests.
 - Hardened imports against silent data loss by rejecting nonempty cells under blank headings or beyond the header row; extra empty cells and whitespace-only values remain harmless.
 - Corrected multi-location export/import round-trip by grouping repeated primary codes only when product details and aliases match and rows target distinct locations.
 - Disabled public signup outside development pending verified email and abuse controls; oversized emails are rejected before reaching Django's shorter username field.
@@ -76,7 +77,7 @@ Repository started with a README only. Product docs were inspected and are prese
 ## Validation log
 
 - `python3 -m venv .venv && .venv/bin/python -m pip install -r requirements.txt` — passed at initial setup.
-- `DJANGO_DEBUG=1 .venv/bin/python manage.py test --verbosity 1` using SQLite — passed 111 tests; eight PostgreSQL-specific locking/concurrency tests were skipped as intended.
+- `DJANGO_DEBUG=1 .venv/bin/python manage.py test --verbosity 1` using SQLite — passed 112 tests; eight PostgreSQL-specific locking/concurrency tests were skipped as intended.
 - `DJANGO_DEBUG=1 DATABASE_URL=postgresql://…@127.0.0.1:55433/stocksystem DATABASE_SSLMODE=disable .venv/bin/python manage.py migrate --noinput` against a fresh PostgreSQL 17 container — all migrations, including the stocktake movement-watermark backfill, applied successfully.
 - PostgreSQL 17 with `manage.py test --verbosity 1` — passed all 111 tests, including PostgreSQL locking/concurrency checks for stale-stocktake restart and reorder-alert reconciliation, import correction/mapping safeguards, bulk dispatch/receipt, archived-product errors and report export; the temporary container was stopped and removed.
 - `DJANGO_DEBUG=1 DATABASE_URL=postgresql://…@127.0.0.1:55432/stocksystem DATABASE_SSLMODE=disable .venv/bin/python manage.py migrate --noinput` using an ephemeral PostgreSQL 17 container — all migrations applied.

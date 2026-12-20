@@ -53,7 +53,7 @@ class ProductImportTests(TestCase):
             "file":upload,"source_product_name":"Item Desc","source_category":"product group",
             "source_stock_code":"Internal SKU","source_location_code":"Warehouse","source_quantity":"Qty",
         })
-        self.assertEqual(response.status_code,302)
+        self.assertEqual(response.status_code,302, response.context["form"].errors if response.context else response.content[:500])
         batch=ImportBatch.objects.get(organization=self.organization)
         self.assertEqual(batch.rows.get().errors,[])
         self.client.post(reverse("import_commit",args=(batch.pk,)))
@@ -76,6 +76,15 @@ class ProductImportTests(TestCase):
         })
         self.assertEqual(response.status_code,200)
         self.assertIn("was not found",str(response.context["form"].errors))
+
+    def test_custom_mapping_cannot_reuse_a_standard_alias_column(self):
+        upload=SimpleUploadedFile("custom.csv",b"Product name,Stock Code,Category\nOil Filter,FILTER9,Filters\n",content_type="text/csv")
+        response=self.client.post(reverse("import_upload"),{
+            "file":upload,"source_product_name":"Stock Code","source_category":"Category",
+        })
+        self.assertEqual(response.status_code,200)
+        self.assertIn("only one product field",str(response.context["form"].errors))
+        self.assertFalse(ImportBatch.objects.filter(organization=self.organization).exists())
 
     def test_import_rejects_nonempty_data_without_a_header(self):
         for text in (

@@ -100,7 +100,10 @@ def _read_records(content, filename, column_mapping=None):
     normalized_headers = [_normalize_header(value) for value in raw_headers]
     if len(normalized_headers) != len(set(normalized_headers)):
         raise ImportValidationError("The file contains duplicate columns after header normalization.")
-    header_indices = {key: index for index, key in enumerate(normalized_headers) if key}
+    # Ignore unfamiliar headers until the user explicitly maps them. Treating
+    # every normalized label as a field makes a legitimate custom mapping look
+    # like a duplicate assignment to an unknown pseudo-field.
+    header_indices = {key: index for index, key in enumerate(normalized_headers) if key in MAPPABLE_FIELDS}
     mapped_indices = {}
     for target, source in (column_mapping or {}).items():
         if not source:
@@ -112,6 +115,11 @@ def _read_records(content, filename, column_mapping=None):
             raise ImportValidationError(f"Column '{source}' was not found exactly once in the file header.")
         index = matches[0]
         if index in mapped_indices.values():
+            raise ImportValidationError("Each source column can be mapped to only one product field.")
+        # A column may already have been recognized through a standard alias
+        # (for example, "Stock Code"). Do not let an explicit mapping silently
+        # reuse that same data for a second field.
+        if any(auto_index == index and auto_target != target for auto_target, auto_index in header_indices.items()):
             raise ImportValidationError("Each source column can be mapped to only one product field.")
         mapped_indices[target] = index
     for target, index in mapped_indices.items():
