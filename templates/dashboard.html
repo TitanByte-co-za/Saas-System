@@ -1,4 +1,6 @@
-{% extends "base.html" %}{% block title %}Overview · StockSystem{% endblock %}{% block content %}
+{% extends "base.html" %}
+{% block title %}Overview · StockSystem{% endblock %}
+{% block content %}
 <div class="page-heading"><div><p class="eyebrow">WORKSPACE</p><h1>Good to see you, {{ user.first_name|default:user.username }}</h1><p class="muted">A clear view of your stock operations.</p></div></div>
 {% if active_membership %}
 <section class="stats" aria-label="Workspace summary">
@@ -9,7 +11,19 @@
   <article class="stat"><span>Replenishment suggestions</span><strong>{{ reorder_alert_count }}</strong><a href="{% url 'reorder_list' %}">Review reorder rules</a></article>
 </section>
 {% if active_reorder_alerts %}<section class="panel"><div class="section-heading"><h2>Stock needs attention</h2><a href="{% url 'reorder_list' %}">Review all suggestions</a></div><ul class="simple-list">{% for alert in active_reorder_alerts %}<li><span>{{ alert.rule.product.name }} at {{ alert.rule.location.name }} is at or below its reorder point.</span><a href="{% url 'reorder_list' %}">Review</a></li>{% endfor %}</ul></section>{% endif %}
-<section class="panel"><div class="section-heading"><div><h2>Get started</h2><p class="muted">Set up a simple catalogue and track its stock.</p></div></div><div class="actions"><a class="button" href="{% url 'category_create' %}">Add a category</a><a class="button secondary" href="{% url 'product_create' %}">Add a product</a><a class="button secondary" href="{% url 'location_create' %}">Add a location</a><a class="button secondary" href="{% url 'transaction_create' %}">Record stock</a></div></section>
+{% if category_count == 0 %}
+<section class="panel"><h2>Set up your workspace</h2><p>Start by adding a product category. You can then add a stock location and products.</p>{% if can_manage_catalog %}<a class="button" href="{% url 'category_create' %}">Add a category</a>{% else %}<p class="muted">Ask a workspace manager to complete setup.</p>{% endif %}</section>
+{% elif location_count == 0 %}
+<section class="panel"><h2>Add a stock location</h2><p>Set up where stock is stored before recording stock movements.</p>{% if can_manage_catalog %}<a class="button" href="{% url 'location_create' %}">Add a location</a>{% else %}<p class="muted">Ask a workspace manager to complete setup.</p>{% endif %}</section>
+{% elif product_count == 0 %}
+<section class="panel"><h2>Add your first product</h2><p>Your categories and stock locations are ready. Add products before recording opening stock.</p>{% if can_manage_catalog %}<a class="button" href="{% url 'product_create' %}">Add a product</a>{% else %}<p class="muted">Ask a workspace manager to complete setup.</p>{% endif %}</section>
+{% elif movement_count == 0 %}
+<section class="panel"><h2>Record your starting stock</h2><p>Your catalogue is ready. Enter the stock you currently hold at each location.</p>{% if can_manage_stock %}<a class="button" href="{% url 'transaction_create' %}">Receive opening stock</a>{% else %}<p class="muted">Ask a stock operator to enter the starting quantities.</p>{% endif %}</section>
+{% elif can_manage_stock %}
+<section class="panel"><div class="section-heading"><div><h2>Common stock tasks</h2><p class="muted">Keep stock records current as work happens.</p></div></div><div class="actions"><a class="button" href="{% url 'transaction_create' %}">Record stock</a><a class="button secondary" href="{% url 'stocktake_list' %}">Start a stocktake</a><a class="button secondary" href="{% url 'reorder_list' %}">Review replenishment</a></div></section>
+{% else %}
+<section class="panel"><h2>Workspace activity</h2><p>Review catalogue, activity and replenishment information for your organization.</p><div class="actions"><a class="button secondary" href="{% url 'product_list' %}">Products</a><a class="button secondary" href="{% url 'movement_list' %}">Stock activity</a><a class="button secondary" href="{% url 'reorder_list' %}">Replenishment</a></div></section>
+{% endif %}
 {% if organizations|length > 1 %}<section class="panel"><h2>Switch organization</h2><form method="post" action="{% url 'organization_switch' %}" class="inline-form">{% csrf_token %}<label for="organization_id">Organization</label><select name="organization_id" id="organization_id">{% for membership in organizations %}<option value="{{ membership.organization_id }}" {% if membership.organization_id == active_membership.organization_id %}selected{% endif %}>{{ membership.organization.name }}</option>{% endfor %}</select><button class="button secondary">Switch</button></form></section>{% endif %}
 {% else %}<section class="empty-state"><h1>Create your organization</h1><p>Start by setting up the workspace for your business.</p><a class="button" href="{% url 'organization_create' %}">Create organization</a></section>{% endif %}
 {% endblock %}

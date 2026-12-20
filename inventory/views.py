@@ -38,7 +38,14 @@ def _page_url(request, page, parameter, direction):
 @require_http_methods(["GET", "POST"])
 def transaction_create(request):
     organization = request.membership.organization
-    form = StockTransactionForm(request.POST or None, organization=organization)
+    initial={}
+    if request.method=="GET":
+        requested_product=request.GET.get("product")
+        if requested_product:
+            initial_product=Product.objects.filter(organization=organization,is_archived=False,pk=requested_product).values_list("pk",flat=True).first()
+            if initial_product is not None:
+                initial["product"]=initial_product
+    form = StockTransactionForm(request.POST or None, organization=organization, initial=initial)
     if request.method == "POST" and form.is_valid():
         data = form.cleaned_data
         quantity = data["quantity"]

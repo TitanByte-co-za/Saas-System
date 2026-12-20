@@ -40,6 +40,43 @@ class SignupTests(TestCase):
         self.assertFalse(User.objects.exists())
 
 
+class DashboardSetupTests(TestCase):
+    def setUp(self):
+        self.user=User.objects.create_user(username="dashboard-owner",password="test-pass-12345")
+        self.organization=Organization.objects.create(name="Dashboard tenant")
+        self.membership=Membership.objects.create(user=self.user,organization=self.organization,role=Membership.Role.OWNER)
+        self.client.force_login(self.user)
+
+    def test_dashboard_guides_new_workspace_to_the_next_setup_step(self):
+        from catalog.models import Category, StockLocation
+        from catalog.services import create_product
+        from inventory.services import apply_stock_transaction
+        import uuid
+        from decimal import Decimal
+        url=reverse("dashboard")
+        response=self.client.get(url)
+        self.assertContains(response,"adding a product category")
+        self.assertNotContains(response,"Receive opening stock")
+        category=Category.objects.create(organization=self.organization,name="Parts",code_prefix="PAR")
+        self.assertContains(self.client.get(url),"Add a stock location")
+        location=StockLocation.objects.create(organization=self.organization,name="Main",code="MAIN")
+        self.assertContains(self.client.get(url),"Add your first product")
+        product=create_product(organization=self.organization,actor=self.user,category=category,name="Filter")
+        self.assertContains(self.client.get(url),"Record your starting stock")
+        apply_stock_transaction(organization=self.organization,actor=self.user,product_id=product.pk,kind="receive",
+            changes=[(location,Decimal("3"))],reason="Opening stock",idempotency_key=uuid.uuid4())
+        active=self.client.get(url)
+        self.assertContains(active,"Common stock tasks")
+        self.assertContains(active,"Start a stocktake")
+        self.assertNotContains(active,"Add a category")
+
+    def test_read_only_member_gets_no_catalogue_setup_action(self):
+        self.membership.role=Membership.Role.READ_ONLY
+        self.membership.save(update_fields=("role",))
+        response=self.client.get(reverse("dashboard"))
+        self.assertContains(response,"Ask a workspace manager to complete setup.")
+        self.assertNotContains(response,'href="/catalog/categories/new/"')
+
 class PasswordChangeTests(TestCase):
     def setUp(self):
         self.password="A-Strong-Example-Passphrase-443!"

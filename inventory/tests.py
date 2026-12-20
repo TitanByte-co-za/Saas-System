@@ -89,6 +89,15 @@ class InventoryTests(TestCase):
         response = self.client.get(reverse("transaction_create"))
         self.assertEqual(response.status_code, 200)
         self.assertTrue(response.context["form"]["idempotency_key"].value())
+        prefilled=self.client.get(reverse("transaction_create"),{"product":self.product.pk})
+        self.assertEqual(prefilled.context["form"]["product"].value(),self.product.pk)
+        other=Organization.objects.create(name="Outside product")
+        other_user=User.objects.create_user(username="outside-product",password="test-pass-12345")
+        Membership.objects.create(user=other_user,organization=other,role=Membership.Role.OWNER)
+        category=Category.objects.create(organization=other,name="Parts",code_prefix="OTH")
+        foreign=create_product(organization=other,actor=other_user,category=category,name="Foreign")
+        forged=self.client.get(reverse("transaction_create"),{"product":foreign.pk})
+        self.assertIsNone(forged.context["form"]["product"].value())
 
     def test_transaction_availability_preview_counts_reservations_and_scanned_aliases(self):
         from commerce.models import Party
