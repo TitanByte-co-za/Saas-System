@@ -1,4 +1,5 @@
 import csv
+import json
 from django.contrib import messages
 from django.http import StreamingHttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
@@ -114,17 +115,23 @@ class Echo:
 @membership_required()
 @require_GET
 def export_products(request):
+    from django.db.models import Prefetch
+    from commerce.models import Party, SupplierProductCode
     organization = request.membership.organization
-    products = Product.objects.filter(organization=organization).select_related("category").prefetch_related("codes", "balances__location").order_by("name").iterator(chunk_size=300)
+    supplier_codes=SupplierProductCode.objects.filter(organization=organization,
+        supplier__organization=organization,supplier__kind=Party.Kind.SUPPLIER).select_related("supplier").order_by("supplier__name","code")
+    products = Product.objects.filter(organization=organization).select_related("category").prefetch_related(
+        "codes","balances__location",Prefetch("supplier_codes",queryset=supplier_codes)).order_by("name").iterator(chunk_size=300)
     writer = csv.writer(Echo())
     def rows():
-        yield writer.writerow(("product_name", "category", "stock_code", "alternate_codes", "unit", "description", "is_archived", "location_code", "quantity"))
+        yield writer.writerow(("product_name", "category", "stock_code", "alternate_codes", "supplier_codes", "unit", "description", "is_archived", "location_code", "quantity"))
         for product in products:
             aliases = "|".join(code.code for code in product.codes.all() if not code.is_primary)
+            supplier_codes=json.dumps([{"supplier":item.supplier.name,"code":item.code} for item in product.supplier_codes.all()],ensure_ascii=False,separators=(",",":"))
             balances = list(product.balances.all())
             export_balances = balances or [None]
             for balance in export_balances:
-                values = [product.name, product.category.name, product.primary_code, aliases, product.unit, product.description, product.is_archived,
+                values = [product.name, product.category.name, product.primary_code, aliases, supplier_codes, product.unit, product.description, product.is_archived,
                           balance.location.code if balance else "", balance.on_hand if balance else "0"]
                 yield writer.writerow([csv_safe(value) for value in values])
     response = StreamingHttpResponse(rows(), content_type="text/csv; charset=utf-8")

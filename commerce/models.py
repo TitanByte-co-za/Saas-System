@@ -31,6 +31,35 @@ class ProductSupplierPreference(models.Model):
             if not supplier or supplier["organization_id"]!=product_org or supplier["kind"]!=Party.Kind.SUPPLIER or supplier["is_archived"]:
                 raise ValidationError("Choose an active supplier in the product's organization.")
 
+class SupplierProductCode(models.Model):
+    """A supplier's exact item number for a tenant catalogue product."""
+    organization=models.ForeignKey(Organization,on_delete=models.CASCADE,related_name="supplier_product_codes")
+    supplier=models.ForeignKey(Party,on_delete=models.CASCADE,related_name="supplier_product_codes")
+    product=models.ForeignKey(Product,on_delete=models.CASCADE,related_name="supplier_codes")
+    code=models.CharField(max_length=64)
+    created_at=models.DateTimeField(auto_now_add=True)
+    class Meta:
+        ordering=("supplier__name","code","pk")
+        constraints=[models.UniqueConstraint(fields=("organization","supplier","code"),name="unique_supplier_product_code")]
+        indexes=[models.Index(fields=("organization","product"),name="supplier_code_product_idx")]
+    def clean(self):
+        from django.core.exceptions import ValidationError
+        from catalog.codes import validate_code
+        try:
+            self.code=validate_code(self.code)
+        except ValueError as error:
+            raise ValidationError({"code":str(error)}) from error
+        product=Product.objects.filter(pk=self.product_id).values("organization_id","is_archived").first() if self.product_id else None
+        supplier=Party.objects.filter(pk=self.supplier_id).values("organization_id","kind","is_archived").first() if self.supplier_id else None
+        if not product or product["organization_id"]!=self.organization_id or product["is_archived"]:
+            raise ValidationError({"product":"Choose an active product in this workspace."})
+        if not supplier or supplier["organization_id"]!=self.organization_id or supplier["kind"]!=Party.Kind.SUPPLIER or supplier["is_archived"]:
+            raise ValidationError({"supplier":"Choose an active supplier in this workspace."})
+    def save(self,*args,**kwargs):
+        # Keep the tenant/supplier/product invariant for direct ORM writes too.
+        self.full_clean()
+        return super().save(*args,**kwargs)
+
 class PartyImportBatch(models.Model):
     class Status(models.TextChoices):
         PREVIEW="preview","Preview"

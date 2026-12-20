@@ -145,10 +145,61 @@ def product_create(request):
 
 @membership_required()
 def product_detail(request, product_id):
+    from django.db.models import Prefetch
+    from commerce.models import Party, SupplierProductCode
     organization = request.membership.organization
-    product = get_object_or_404(Product.objects.filter(organization=organization).prefetch_related("codes"), pk=product_id)
+    supplier_codes=SupplierProductCode.objects.filter(organization=organization,
+        supplier__organization=organization,supplier__kind=Party.Kind.SUPPLIER).select_related("supplier")
+    product = get_object_or_404(Product.objects.filter(organization=organization).prefetch_related(
+        "codes",Prefetch("supplier_codes",queryset=supplier_codes)), pk=product_id)
     balances = stock_availability_queryset(organization).filter(product=product).select_related("location").order_by("location__name")
-    return render(request, "catalog/product_detail.html", {"product": product, "balances": balances})
+    from commerce.forms import ProductSupplierCodeForm
+    can_edit=request.membership.role in WRITE_ROLES
+    form=ProductSupplierCodeForm(organization=organization) if can_edit and not product.is_archived else None
+    return render(request, "catalog/product_detail.html", {"product": product, "balances": balances,"supplier_code_form":form,"can_edit":can_edit})
+
+@membership_required(WRITE_ROLES)
+@require_POST
+def product_supplier_code_add(request,product_id):
+    from django.db import IntegrityError
+    from commerce.forms import ProductSupplierCodeForm
+    from commerce.sourcing import add_supplier_product_code
+    organization=request.membership.organization
+    product=get_object_or_404(Product,organization=organization,pk=product_id,is_archived=False)
+    form=ProductSupplierCodeForm(request.POST,organization=organization)
+    if form.is_valid():
+        try:
+            entry=add_supplier_product_code(organization=organization,product_id=product.pk,
+                actor=request.user,supplier_id=form.cleaned_data["supplier"].pk,code=form.cleaned_data["code"])
+        except (ValidationError,IntegrityError) as error:
+            form.add_error(None,str(error))
+        else:
+            messages.success(request,f"Supplier code {entry.code} added for {entry.supplier.name}.")
+            return redirect("product_detail",product_id=product.pk)
+    from django.db.models import Prefetch
+    from commerce.models import Party, SupplierProductCode
+    supplier_codes=SupplierProductCode.objects.filter(organization=organization,
+        supplier__organization=organization,supplier__kind=Party.Kind.SUPPLIER).select_related("supplier")
+    product=Product.objects.filter(organization=organization).prefetch_related(
+        "codes",Prefetch("supplier_codes",queryset=supplier_codes)).get(pk=product.pk)
+    balances=stock_availability_queryset(organization).filter(product=product).select_related("location").order_by("location__name")
+    return render(request,"catalog/product_detail.html",{"product":product,"balances":balances,"supplier_code_form":form,"can_edit":True})
+
+@membership_required(WRITE_ROLES)
+@require_POST
+def product_supplier_code_delete(request,product_id,code_id):
+    from commerce.models import Party, SupplierProductCode
+    from commerce.sourcing import delete_supplier_product_code
+    organization=request.membership.organization
+    entry=get_object_or_404(SupplierProductCode.objects.filter(organization=organization,
+        product__organization=organization,supplier__organization=organization,supplier__kind=Party.Kind.SUPPLIER),
+        product_id=product_id,pk=code_id)
+    try:
+        delete_supplier_product_code(organization=organization,actor=request.user,product_id=product_id,code_id=entry.pk)
+    except ValidationError as error:
+        raise Http404 from error
+    messages.success(request,"Supplier product code removed.")
+    return redirect("product_detail",product_id=product_id)
 
 @membership_required(WRITE_ROLES)
 @require_http_methods(["GET", "POST"])

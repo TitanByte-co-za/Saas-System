@@ -154,6 +154,20 @@ class ProductSupplierPreferenceForm(forms.Form):
         if not self.is_bound and product:
             self.initial["preferred_supplier"]=getattr(getattr(product,"supplier_preference",None),"supplier_id",None)
 
+class ProductSupplierCodeForm(forms.Form):
+    supplier=forms.ModelChoiceField(queryset=Party.objects.none())
+    code=forms.CharField(max_length=64,label="Supplier's product code",
+        help_text="This exact code is used only when scanning a purchase order from the selected supplier.")
+    def __init__(self,*args,organization,**kwargs):
+        super().__init__(*args,**kwargs)
+        self.fields["supplier"].queryset=Party.objects.filter(organization=organization,kind=Party.Kind.SUPPLIER,is_archived=False)
+    def clean_code(self):
+        from catalog.codes import validate_code
+        try:
+            return validate_code(self.cleaned_data["code"])
+        except ValueError as error:
+            raise forms.ValidationError(str(error)) from error
+
 class PartyImportUploadForm(forms.Form):
     file=forms.FileField(label="Customer or supplier CSV",help_text="Use a CSV downloaded from a StockSystem directory or a CSV with name, email, phone, and status columns.")
     def clean_file(self):

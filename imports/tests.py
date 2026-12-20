@@ -1,4 +1,6 @@
 import io
+import json
+import csv
 import uuid
 from decimal import Decimal
 from openpyxl import Workbook
@@ -336,10 +338,17 @@ class ProductImportTests(TestCase):
         self.assertNotEqual(batch.organization_id, other.id)
 
     def test_export_is_tenant_scoped_and_neutralizes_spreadsheet_formulas(self):
+        from commerce.models import Party, SupplierProductCode
+        category=Category.objects.get(organization=self.organization,name="Filters")
+        product=create_product(organization=self.organization,actor=self.user,category=category,name="Supplier part",existing_code="EXPORT1")
+        supplier=Party.objects.create(organization=self.organization,kind=Party.Kind.SUPPLIER,name="Supplier A")
+        SupplierProductCode.objects.create(organization=self.organization,supplier=supplier,product=product,code="VENDOR-42")
         self.assertEqual(csv_safe(" =HYPERLINK(\"https://bad\")"), "' =HYPERLINK(\"https://bad\")")
         response = self.client.get(reverse("export_products"))
         body = b"".join(response.streaming_content).decode("utf-8")
         self.assertIn("product_name,category", body)
+        row=next(item for item in csv.DictReader(io.StringIO(body)) if item["stock_code"]=="EXPORT1")
+        self.assertEqual(json.loads(row["supplier_codes"]),[{"supplier":"Supplier A","code":"VENDOR-42"}])
         self.assertNotIn("Other Tenant Item", body)
 
     def test_multi_location_export_round_trips_as_one_product(self):

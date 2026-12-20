@@ -18,7 +18,7 @@ from catalog.models import Category, Product, ProductCode, StockLocation
 from catalog.services import create_product
 from inventory.models import StockBalance, StockMovement, StockReservation
 from inventory.services import InsufficientStock, apply_stock_transaction
-from .models import Party, PartyImportBatch, ProductSupplierPreference, PurchaseOrder, PurchaseOrderLine, Quote, SalesOrder, SalesReturn
+from .models import Party, PartyImportBatch, ProductSupplierPreference, SupplierProductCode, PurchaseOrder, PurchaseOrderLine, Quote, SalesOrder, SalesReturn
 from .services import (CommerceError, approve_purchase_order, cancel_order, create_order,
                        dispatch_order, receive_purchase_order, create_quote, accept_quote, convert_quote_to_order,
                        create_sales_return, approve_sales_return, reject_sales_return, create_purchase_order)
@@ -109,6 +109,124 @@ class CommerceWorkflowTests(TestCase):
         self.assertIn("No purchase order unit price is stored.",po_csv)
         return_csv=b"".join(self.client.get(reverse("sales_return_export")).streaming_content).decode("utf-8")
         self.assertIn("'@Return reason",return_csv)
+
+    def test_supplier_product_code_management_is_tenant_role_and_supplier_scoped(self):
+        from django.core.exceptions import ValidationError
+        from django.urls import reverse
+        from .sourcing import add_supplier_product_code
+        second_product=create_product(organization=self.org,actor=self.user,category=self.product.category,
+            name="Air filter",existing_code="AIR-F1")
+        self.client.force_login(self.user)
+        add_url=reverse("product_supplier_code_add",args=(self.product.pk,))
+        response=self.client.post(add_url,{"supplier":self.supplier.pk,"code":" vendor-007 "})
+        self.assertRedirects(response,reverse("product_detail",args=(self.product.pk,)))
+        first=SupplierProductCode.objects.get(organization=self.org,supplier=self.supplier,product=self.product)
+        self.assertEqual(first.code,"VENDOR-007")
+        self.assertContains(self.client.get(reverse("product_detail",args=(self.product.pk,))),"VENDOR-007")
+
+        duplicate=self.client.post(add_url,{"supplier":self.supplier.pk,"code":"VENDOR-007"})
+        self.assertEqual(duplicate.status_code,200)
+        self.assertEqual(SupplierProductCode.objects.filter(organization=self.org,supplier=self.supplier,code="VENDOR-007").count(),1)
+        other_supplier=Party.objects.create(organization=self.org,kind=Party.Kind.SUPPLIER,name="Second supplier")
+        allowed=self.client.post(add_url,{"supplier":other_supplier.pk,"code":"VENDOR-007"})
+        self.assertRedirects(allowed,reverse("product_detail",args=(self.product.pk,)))
+        self.assertEqual(SupplierProductCode.objects.filter(organization=self.org,code="VENDOR-007").count(),2)
+
+        same_supplier_other_product=self.client.post(reverse("product_supplier_code_add",args=(second_product.pk,)),
+            {"supplier":self.supplier.pk,"code":"VENDOR-007"})
+        self.assertEqual(same_supplier_other_product.status_code,200)
+        self.assertFalse(SupplierProductCode.objects.filter(organization=self.org,supplier=self.supplier,product=second_product).exists())
+
+        archived_supplier=Party.objects.create(organization=self.org,kind=Party.Kind.SUPPLIER,name="Archived supplier",is_archived=True)
+        invalid=self.client.post(add_url,{"supplier":archived_supplier.pk,"code":"ARCHIVE-1"})
+        self.assertEqual(invalid.status_code,200)
+        self.assertFalse(SupplierProductCode.objects.filter(code="ARCHIVE-1").exists())
+
+        foreign=Organization.objects.create(name="Supplier code other tenant")
+        foreign_user=User.objects.create_user(username="supplier-code-foreign",password="test-pass-12345")
+        Membership.objects.create(user=foreign_user,organization=foreign,role=Membership.Role.OWNER)
+        foreign_category=Category.objects.create(organization=foreign,name="Parts",code_prefix="FPA")
+        foreign_product=create_product(organization=foreign,actor=foreign_user,category=foreign_category,name="Foreign")
+        foreign_supplier=Party.objects.create(organization=foreign,kind=Party.Kind.SUPPLIER,name="Foreign supplier")
+        foreign_code=add_supplier_product_code(organization=foreign,actor=foreign_user,product_id=foreign_product.pk,
+            supplier_id=foreign_supplier.pk,code="REMOTE-1")
+        with self.assertRaises(ValidationError):
+            SupplierProductCode.objects.create(organization=self.org,supplier=self.supplier,product=foreign_product,code="BAD-PRODUCT-TENANT")
+        with self.assertRaises(ValidationError):
+            SupplierProductCode.objects.create(organization=self.org,supplier=foreign_supplier,product=self.product,code="BAD-SUPPLIER-TENANT")
+        # Defend reads/exports even if a bulk write or database repair bypasses model.save().
+        malformed=SupplierProductCode(organization=self.org,supplier=foreign_supplier,product=self.product,code="HIDDEN-FOREIGN")
+        SupplierProductCode.objects.bulk_create([malformed])
+        product_page=self.client.get(reverse("product_detail",args=(self.product.pk,)))
+        self.assertNotContains(product_page,"HIDDEN-FOREIGN")
+        self.assertNotContains(product_page,"Foreign supplier")
+        exported=self.client.get(reverse("export_products"))
+        self.assertNotIn("HIDDEN-FOREIGN",b"".join(exported.streaming_content).decode())
+        self.assertEqual(self.client.post(reverse("product_supplier_code_delete",args=(self.product.pk,malformed.pk))).status_code,404)
+        self.assertTrue(SupplierProductCode.objects.filter(pk=malformed.pk).exists())
+        invalid_supplier=self.client.post(add_url,{"supplier":foreign_supplier.pk,"code":"REMOTE-2"})
+        self.assertEqual(invalid_supplier.status_code,200)
+        self.assertFalse(SupplierProductCode.objects.filter(code="REMOTE-2").exists())
+        self.assertEqual(self.client.post(reverse("product_supplier_code_add",args=(foreign_product.pk,)),
+            {"supplier":self.supplier.pk,"code":"REMOTE-3"}).status_code,404)
+        self.assertEqual(self.client.post(reverse("product_supplier_code_delete",args=(self.product.pk,foreign_code.pk))).status_code,404)
+        self.assertTrue(SupplierProductCode.objects.filter(pk=foreign_code.pk).exists())
+        self.assertRedirects(self.client.post(reverse("product_supplier_code_delete",args=(self.product.pk,first.pk))),
+            reverse("product_detail",args=(self.product.pk,)))
+        self.assertFalse(SupplierProductCode.objects.filter(pk=first.pk).exists())
+        second_product.is_archived=True
+        second_product.save(update_fields=("is_archived","updated_at"))
+        self.assertEqual(self.client.post(reverse("product_supplier_code_add",args=(second_product.pk,)),
+            {"supplier":other_supplier.pk,"code":"ARCHIVED-P"}).status_code,404)
+
+        readonly=User.objects.create_user(username="supplier-code-readonly",password="test-pass-12345")
+        Membership.objects.create(user=readonly,organization=self.org,role=Membership.Role.READ_ONLY)
+        self.client.force_login(readonly)
+        denied=self.client.post(add_url,{"supplier":other_supplier.pk,"code":"READONLY-1"})
+        self.assertRedirects(denied,reverse("dashboard"))
+        self.assertFalse(SupplierProductCode.objects.filter(code="READONLY-1").exists())
+
+    def test_purchase_receipt_scan_prefers_supplier_code_falls_back_and_other_scans_stay_global(self):
+        from django.urls import reverse
+        from catalog.models import ProductCode
+        from .sourcing import add_supplier_product_code
+        target=create_product(organization=self.org,actor=self.user,category=self.product.category,
+            name="Target supplier part",existing_code="TARGET-01")
+        # A global code can be the same string as another supplier's item number.
+        ProductCode.objects.create(organization=self.org,product=self.product,code="VENDOR-001",source="alternate")
+        supplier_code=add_supplier_product_code(organization=self.org,actor=self.user,product_id=target.pk,
+            supplier_id=self.supplier.pk,code=" vendor-001 ")
+        po=create_purchase_order(organization=self.org,actor=self.user,supplier=self.supplier,location=self.location,
+            lines=[(target.pk,"4"),(self.product.pk,"2")])
+        approve_purchase_order(organization=self.org,actor=self.user,order=po)
+        target_line=po.lines.get(product=target)
+        self.client.force_login(self.user)
+        scan_url=reverse("purchase_order_receive_bulk",args=(po.pk,))
+        transactions_before=StockMovement.objects.count()
+        supplier_match=self.client.post(scan_url,{"action":"scan_lookup","scan_code":supplier_code.code.lower()})
+        self.assertEqual(supplier_match.status_code,200)
+        self.assertEqual(supplier_match.context["focus_field_name"],f"quantity_{target_line.pk}")
+        self.assertContains(supplier_match,f"{target.name} found")
+        global_match=self.client.post(scan_url,{"action":"scan_lookup","scan_code":self.product.primary_code})
+        self.assertEqual(global_match.status_code,200)
+        self.assertEqual(global_match.context["focus_field_name"],f"quantity_{po.lines.get(product=self.product).pk}")
+        Party.objects.filter(pk=self.supplier.pk).update(is_archived=True)
+        archived_supplier_match=self.client.post(scan_url,{"action":"scan_lookup","scan_code":supplier_code.code})
+        self.assertEqual(archived_supplier_match.status_code,200)
+        self.assertEqual(archived_supplier_match.context["focus_field_name"],f"quantity_{target_line.pk}")
+        self.assertEqual(StockMovement.objects.count(),transactions_before)
+        self.assertEqual(po.lines.get(product=target).quantity_received,Decimal("0.000"))
+
+        apply_stock_transaction(organization=self.org,actor=self.user,product_id=target.pk,kind="receive",
+            changes=[(self.location,Decimal("3"))],reason="Test stock",idempotency_key=uuid.uuid4())
+        sales_order=create_order(organization=self.org,actor=self.user,customer=self.customer,location=self.location,
+            lines=[(target.pk,"1","1.00")])
+        dispatch_url=reverse("order_dispatch_bulk",args=(sales_order.pk,))
+        movement_count=StockMovement.objects.count()
+        dispatch_scan=self.client.post(dispatch_url,{"action":"scan_lookup","scan_code":supplier_code.code})
+        self.assertEqual(dispatch_scan.status_code,200)
+        self.assertContains(dispatch_scan,"This product is not listed on this sales order.")
+        self.assertEqual(StockMovement.objects.count(),movement_count)
 
     def test_order_reserves_without_changing_physical_balance(self):
         order=self.order()
@@ -716,6 +834,7 @@ class CommerceWorkflowTests(TestCase):
         url=reverse("order_dispatch_bulk",args=(order.pk,))
         expected={
             "UNKNOWN-SALE":"No active product has that code",
+            "X"*65:"Product codes must be 64 characters or fewer.",
             foreign_product.primary_code:"No active product has that code",
             unlisted.primary_code:"not listed on this sales order",
             second.primary_code:"already fully dispatched",
@@ -778,6 +897,7 @@ class CommerceWorkflowTests(TestCase):
         url=reverse("purchase_order_receive_bulk",args=(po.pk,))
         expected={
             "UNKNOWN1":"No active product has that code",
+            "X"*65:"Product codes must be 64 characters or fewer.",
             foreign_product.primary_code:"No active product has that code",
             unlisted.primary_code:"not listed on this purchase order",
             second.primary_code:"already fully received",
@@ -858,6 +978,25 @@ class CommerceConcurrencyTests(TransactionTestCase):
             outcomes=list(pool.map(commit,batches))
         self.assertEqual(outcomes.count(True),1)
         self.assertEqual(Party.objects.filter(organization=self.org,kind=Party.Kind.SUPPLIER,name__iexact="Concurrent supplier").count(),1)
+    def test_concurrent_supplier_code_additions_cannot_create_ambiguous_mapping(self):
+        from django.core.exceptions import ValidationError
+        from .sourcing import add_supplier_product_code
+        supplier=Party.objects.create(organization=self.org,kind=Party.Kind.SUPPLIER,name="Concurrent supplier code")
+        barrier=Barrier(2)
+        def add(_):
+            try:
+                barrier.wait(timeout=10)
+                add_supplier_product_code(organization=self.org,actor=self.user,product_id=self.product.pk,
+                    supplier_id=supplier.pk,code="SUPPLIER-SHARED")
+                return True
+            except (ValidationError,IntegrityError):
+                return False
+            finally:
+                connections.close_all()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes=list(pool.map(add,range(2)))
+        self.assertEqual(outcomes.count(True),1)
+        self.assertEqual(SupplierProductCode.objects.filter(organization=self.org,supplier=supplier,code="SUPPLIER-SHARED").count(),1)
     def test_concurrent_orders_cannot_reserve_more_than_stock(self):
         barrier=Barrier(2)
         def reserve(_):

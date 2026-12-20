@@ -268,10 +268,14 @@ def order_dispatch_bulk(request,order_id):
     focus_field_name=""
     form=BulkLineQuantityForm(None if scanning else request.POST or None,items=lines)
     if scanning:
-        scan_code="".join(request.POST.get("scan_code","").split()).upper()
+        raw_scan_code=request.POST.get("scan_code","")
+        too_long=len(raw_scan_code)>64
+        scan_code="" if too_long else "".join(raw_scan_code.split()).upper()
         product_code=ProductCode.objects.filter(organization=org,code=scan_code,
             product__organization=org,product__is_archived=False).first() if scan_code else None
-        if product_code is None:
+        if too_long:
+            messages.error(request,"Product codes must be 64 characters or fewer.")
+        elif product_code is None:
             messages.error(request,"No active product has that code in this workspace.")
         else:
             line=next((item for item in order_lines if item.product_id==product_code.product_id),None)
@@ -471,13 +475,16 @@ def purchase_order_receive_bulk(request,order_id):
     focus_field_name=""
     form=BulkLineQuantityForm(None if scanning else request.POST or None,items=lines)
     if scanning:
-        scan_code="".join(request.POST.get("scan_code","").split()).upper()
-        product_code=ProductCode.objects.filter(organization=org,code=scan_code,
-            product__organization=org,product__is_archived=False).first() if scan_code else None
-        if product_code is None:
+        raw_scan_code=request.POST.get("scan_code","")
+        too_long=len(raw_scan_code)>64
+        from .sourcing import supplier_product_for_purchase_scan
+        product=None if too_long else supplier_product_for_purchase_scan(organization=org,supplier_id=order.supplier_id,code=raw_scan_code)
+        if too_long:
+            messages.error(request,"Product codes must be 64 characters or fewer.")
+        elif product is None:
             messages.error(request,"No active product has that code in this workspace.")
         else:
-            line=next((item for item in order_lines if item.product_id==product_code.product_id),None)
+            line=next((item for item in order_lines if item.product_id==product.pk),None)
             if line is None:
                 messages.error(request,"This product is not listed on this purchase order.")
             elif line.quantity_received>=line.quantity:
