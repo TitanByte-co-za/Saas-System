@@ -9,6 +9,7 @@ from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_GET, require_http_methods, require_POST
 from accounts.services import WRITE_ROLES, STOCK_ROLES, membership_required
+from catalog.models import ProductCode
 from inventory.models import StockReservation
 from inventory.services import StockError
 from .forms import PartyForm, PartyImportUploadForm, SalesOrderForm, DispatchForm, BulkLineQuantityForm, QuoteForm, QuoteConvertForm, PurchaseOrderForm, ReceiveForm
@@ -436,16 +437,35 @@ def purchase_order_receive(request,order_id,line_id):
 def purchase_order_receive_bulk(request,order_id):
     org=request.membership.organization
     order=get_object_or_404(PurchaseOrder.objects.filter(organization=org),pk=order_id)
+    order_lines=list(order.lines.select_related("product").prefetch_related("product__codes").order_by("pk"))
     lines=[]
-    for line in order.lines.select_related("product").prefetch_related("product__codes").order_by("pk"):
+    for line in order_lines:
         remaining=line.quantity-line.quantity_received
         if remaining>0:
             lines.append((line.pk,f"{line.description or line.product.name} · {line.product.primary_code}",remaining))
     if order.status!=PurchaseOrder.Status.APPROVED or not lines:
         messages.info(request,"This purchase order has no remaining approved quantities to receive.")
         return redirect("purchase_order_list")
-    form=BulkLineQuantityForm(request.POST or None,items=lines)
-    if request.method=="POST" and form.is_valid():
+    scanning=request.method=="POST" and request.POST.get("action")=="scan_lookup"
+    focus_field_name=""
+    form=BulkLineQuantityForm(None if scanning else request.POST or None,items=lines)
+    if scanning:
+        scan_code="".join(request.POST.get("scan_code","").split()).upper()
+        product_code=ProductCode.objects.filter(organization=org,code=scan_code,
+            product__organization=org,product__is_archived=False).first() if scan_code else None
+        if product_code is None:
+            messages.error(request,"No active product has that code in this workspace.")
+        else:
+            line=next((item for item in order_lines if item.product_id==product_code.product_id),None)
+            if line is None:
+                messages.error(request,"This product is not listed on this purchase order.")
+            elif line.quantity_received>=line.quantity:
+                messages.error(request,"This purchase-order item is already fully received.")
+            else:
+                focus_field_name=f"quantity_{line.pk}"
+                form.fields[focus_field_name].widget.attrs["autofocus"]=True
+                messages.success(request,f"{line.product.name} found. Enter the quantity received, then submit the receipt.")
+    elif request.method=="POST" and form.is_valid():
         data=form.cleaned_data
         try:
             receive_purchase_order(organization=org,actor=request.user,order=order,idempotency_key=data["idempotency_key"],quantities=data["quantities"])
@@ -454,7 +474,7 @@ def purchase_order_receive_bulk(request,order_id):
         else:
             messages.success(request,"Selected quantities were received together and recorded in stock history.")
             return redirect("purchase_order_list")
-    return render(request,"commerce/bulk_dispatch_form.html",{"form":form,"order":order,"action":"receive"})
+    return render(request,"commerce/bulk_dispatch_form.html",{"form":form,"order":order,"action":"receive","focus_field_name":focus_field_name})
 
 @membership_required()
 def operations_report(request):

@@ -14,7 +14,7 @@ from django.db import connections, IntegrityError, transaction
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 from accounts.models import Membership, Organization
-from catalog.models import Category, Product, StockLocation
+from catalog.models import Category, Product, ProductCode, StockLocation
 from catalog.services import create_product
 from inventory.models import StockBalance, StockMovement, StockReservation
 from inventory.services import InsufficientStock, apply_stock_transaction
@@ -694,6 +694,52 @@ class CommerceWorkflowTests(TestCase):
         self.assertEqual(response.status_code,302)
         self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,Decimal("12.000"))
         self.assertEqual(StockBalance.objects.get(product=second,location=self.location).on_hand,Decimal("1.000"))
+
+    def test_bulk_receipt_scan_lookup_focuses_primary_and_alternate_code_without_receiving(self):
+        second=create_product(organization=self.org,actor=self.user,category=self.product.category,name="Scan second filter")
+        po=create_purchase_order(organization=self.org,actor=self.user,supplier=self.supplier,location=self.location,
+            lines=[(self.product.pk,"3"),(second.pk,"2")])
+        approve_purchase_order(organization=self.org,actor=self.user,order=po)
+        ProductCode.objects.create(organization=self.org,product=self.product,code="SUPPLIER-ALT",source="alternate")
+        self.client.force_login(self.user)
+        url=reverse("purchase_order_receive_bulk",args=(po.pk,))
+        for code in (self.product.primary_code,"SUPPLIER-ALT"):
+            response=self.client.post(url,{"action":"scan_lookup","scan_code":code})
+            self.assertEqual(response.status_code,200)
+            self.assertEqual(response.context["focus_field_name"],f"quantity_{po.lines.get(product=self.product).pk}")
+            self.assertContains(response,"Scanning finds the open purchase-order line")
+            self.assertContains(response,"autofocus")
+            self.assertEqual(PurchaseOrderLine.objects.get(order=po,product=self.product).quantity_received,Decimal("0.000"))
+            self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,Decimal("10.000"))
+
+    def test_bulk_receipt_scan_lookup_rejects_unknown_foreign_unlisted_and_fully_received_codes(self):
+        second=create_product(organization=self.org,actor=self.user,category=self.product.category,name="Already received filter")
+        unlisted=create_product(organization=self.org,actor=self.user,category=self.product.category,name="Unlisted filter",existing_code="UNLISTED1")
+        po=create_purchase_order(organization=self.org,actor=self.user,supplier=self.supplier,location=self.location,
+            lines=[(self.product.pk,"3"),(second.pk,"2")])
+        approve_purchase_order(organization=self.org,actor=self.user,order=po)
+        receive_purchase_order(organization=self.org,actor=self.user,order=po,idempotency_key=uuid.uuid4(),
+            quantities={po.lines.get(product=second).pk:"2"})
+        foreign=Organization.objects.create(name="Foreign receipt code")
+        foreign_user=User.objects.create_user(username="foreign-receipt-code",password="test-pass-12345")
+        Membership.objects.create(user=foreign_user,organization=foreign,role=Membership.Role.OWNER)
+        foreign_category=Category.objects.create(organization=foreign,name="Other",code_prefix="OTH")
+        foreign_product=create_product(organization=foreign,actor=foreign_user,category=foreign_category,name="Private filter",existing_code="FOREIGN1")
+        self.client.force_login(self.user)
+        url=reverse("purchase_order_receive_bulk",args=(po.pk,))
+        expected={
+            "UNKNOWN1":"No active product has that code",
+            foreign_product.primary_code:"No active product has that code",
+            unlisted.primary_code:"not listed on this purchase order",
+            second.primary_code:"already fully received",
+        }
+        for code,message in expected.items():
+            response=self.client.post(url,{"action":"scan_lookup","scan_code":code})
+            self.assertEqual(response.status_code,200)
+            self.assertEqual(response.context["focus_field_name"],"")
+            self.assertContains(response,message)
+        self.assertEqual(PurchaseOrderLine.objects.get(order=po,product=self.product).quantity_received,Decimal("0.000"))
+        self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,Decimal("10.000"))
 
     def test_archived_product_stock_errors_return_to_bulk_forms_without_partial_changes(self):
         order=self.order(2)
