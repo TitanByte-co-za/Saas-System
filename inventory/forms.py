@@ -33,6 +33,8 @@ class StockTransactionForm(forms.Form):
         return value
     def clean(self):
         cleaned = super().clean()
+        if cleaned.get("quantity") is not None and cleaned["quantity"] < 0 and cleaned.get("kind") in ("receive", "issue", "transfer"):
+            self.add_error("quantity", "Enter a positive quantity for receiving, issuing, or transferring stock.")
         scan_code = cleaned.get("scan_code", "").strip()
         if scan_code:
             normalized = "".join(scan_code.split()).upper()

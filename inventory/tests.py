@@ -151,6 +151,24 @@ class InventoryTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(StockTransaction.objects.count(), 0)
 
+    def test_negative_receive_issue_and_transfer_are_rejected_but_signed_adjustment_works(self):
+        self.client.force_login(self.user)
+        for kind in ("receive","issue","transfer"):
+            payload={"kind":kind,"product":self.product.pk,"source_location":self.location.pk,
+                "destination_location":self.destination.pk if kind=="transfer" else "",
+                "quantity":"-2","reason":"Negative sign check","idempotency_key":str(uuid.uuid4())}
+            response=self.client.post(reverse("transaction_create"),payload)
+            self.assertEqual(response.status_code,200)
+            self.assertIn("quantity",response.context["form"].errors)
+        self.assertEqual(StockTransaction.objects.count(),0)
+        self.apply("receive",changes=[(self.location,Decimal("5"))])
+        response=self.client.post(reverse("transaction_create"),{
+            "kind":"adjust","product":self.product.pk,"source_location":self.location.pk,
+            "quantity":"-2","reason":"Counted lower","idempotency_key":str(uuid.uuid4()),
+        })
+        self.assertEqual(response.status_code,302)
+        self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,Decimal("3.000"))
+
     def test_scanner_input_resolves_primary_and_alternate_codes(self):
         from catalog.models import ProductCode
         ProductCode.objects.create(organization=self.organization,product=self.product,code="ALT-FILTER",source="alternate")
