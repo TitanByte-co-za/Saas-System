@@ -11,5 +11,6 @@
   {% if errors %}<p class="muted">Correct the CSV and upload it again. No rows from this preview can be imported while errors remain.</p>{% endif %}
 </section>
 {% elif batch.status == 'completed' %}<section class="panel"><h2>Import completed</h2><p>Staged personal data was cleared after import. The contacts are now in the directory.</p><a class="button" href="{% if batch.kind == 'customer' %}{% url 'customer_list' %}{% else %}{% url 'supplier_list' %}{% endif %}">Open directory</a></section>
+{% elif batch.status == 'expired' %}<section class="panel"><p>This preview expired after 30 days and its staged contact data was cleared. Upload the CSV again if you still need to import these contacts.</p></section>
 {% else %}<section class="panel"><p>This preview was discarded and its staged contact data was cleared.</p></section>{% endif %}
 {% endblock %}

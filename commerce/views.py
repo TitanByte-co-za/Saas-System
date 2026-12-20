@@ -88,12 +88,18 @@ def party_import_detail(request,batch_id):
 @require_POST
 def party_import_commit(request,batch_id):
     from .party_imports import commit_party_import
+    from .models import PartyImportBatch
     try:
         batch,created=commit_party_import(organization=request.membership.organization,actor=request.user,batch_id=batch_id)
     except CommerceError as error:
         messages.error(request,str(error))
     else:
-        messages.success(request,"Contacts imported." if created else "This contact import was already completed; no duplicates were created.")
+        if created:
+            messages.success(request,"Contacts imported.")
+        elif batch.status==PartyImportBatch.Status.EXPIRED:
+            messages.warning(request,"This preview expired and its staged contact data was cleared. Upload the CSV again to import.")
+        else:
+            messages.success(request,"This contact import was already completed; no duplicates were created.")
     return redirect("party_import_detail",batch_id=batch_id)
 
 @membership_required(WRITE_ROLES)

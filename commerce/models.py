@@ -1,6 +1,7 @@
 from django.conf import settings
 from django.db import models
 from django.db.models.functions import Lower
+from django.utils import timezone
 from accounts.models import Organization
 from catalog.models import Product, StockLocation
 
@@ -35,6 +36,7 @@ class PartyImportBatch(models.Model):
         PREVIEW="preview","Preview"
         COMPLETED="completed","Completed"
         DISCARDED="discarded","Discarded"
+        EXPIRED="expired","Expired"
     organization=models.ForeignKey(Organization,on_delete=models.CASCADE,related_name="party_import_batches")
     kind=models.CharField(max_length=12,choices=Party.Kind.choices)
     created_by=models.ForeignKey(settings.AUTH_USER_MODEL,on_delete=models.PROTECT,related_name="party_import_batches")
@@ -42,6 +44,7 @@ class PartyImportBatch(models.Model):
     file_name=models.CharField(max_length=255)
     rows=models.JSONField(default=list)
     created_at=models.DateTimeField(auto_now_add=True)
+    expires_at=models.DateTimeField(default=timezone.now)
     completed_at=models.DateTimeField(null=True,blank=True)
     class Meta:
         ordering=("-created_at",)

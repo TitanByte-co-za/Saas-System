@@ -1,5 +1,6 @@
 import csv
 import io
+from datetime import timedelta
 from pathlib import PurePath
 
 from django.core.exceptions import ValidationError
@@ -89,6 +90,7 @@ def create_party_import_preview(*,organization,actor,kind,content,file_name):
     return PartyImportBatch.objects.create(
         organization=organization,created_by=actor,kind=kind,
         file_name=PurePath(file_name).name[:255] or "contacts.csv",rows=rows,
+        expires_at=timezone.now()+timedelta(days=30),
     )
 
 
@@ -102,6 +104,11 @@ def commit_party_import(*,organization,actor,batch_id):
         return batch,False
     if batch.status!=PartyImportBatch.Status.PREVIEW:
         raise CommerceError("This import preview was discarded.")
+    if batch.expires_at<=timezone.now():
+        batch.status=PartyImportBatch.Status.EXPIRED
+        batch.rows=[]
+        batch.save(update_fields=("status","rows"))
+        return batch,False
     if any(row.get("errors") for row in batch.rows):
         raise CommerceError("Fix the listed rows by uploading a corrected file before importing.")
     names=[row["data"]["name"] for row in batch.rows]

@@ -7,6 +7,7 @@ from django.contrib.auth.models import User
 from django.core import signing
 from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.core.management import call_command
 from django.test import Client, TestCase, TransactionTestCase, skipUnlessDBFeature
 from django.urls import reverse
 from django.db import connections, IntegrityError, transaction
@@ -389,6 +390,27 @@ class CommerceWorkflowTests(TestCase):
         self.assertEqual(response.status_code,200)
         self.assertContains(response,"no larger than 5 MB")
         self.assertFalse(PartyImportBatch.objects.exists())
+
+    def test_expired_contact_previews_are_cleared_and_cannot_be_committed(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        content=b"name,email,phone,status\nExpired contact,,,active\n"
+        batch=create_party_import_preview(organization=self.org,actor=self.user,kind=Party.Kind.CUSTOMER,content=content,file_name="expired.csv")
+        batch.expires_at=timezone.now()-timedelta(seconds=1); batch.save(update_fields=("expires_at",))
+        batch,created=commit_party_import(organization=self.org,actor=self.user,batch_id=batch.pk)
+        self.assertFalse(created)
+        self.assertEqual(batch.status,PartyImportBatch.Status.EXPIRED)
+        self.assertEqual(batch.rows,[])
+        self.assertFalse(Party.objects.filter(organization=self.org,name="Expired contact").exists())
+
+        batch=create_party_import_preview(organization=self.org,actor=self.user,kind=Party.Kind.CUSTOMER,content=content,file_name="purge.csv")
+        batch.expires_at=timezone.now()-timedelta(seconds=1); batch.save(update_fields=("expires_at",))
+        output=io.StringIO(); call_command("purge_expired_party_imports",dry_run=True,stdout=output)
+        self.assertIn("would be cleared",output.getvalue())
+        batch.refresh_from_db(); self.assertEqual(batch.status,PartyImportBatch.Status.PREVIEW)
+        call_command("purge_expired_party_imports",stdout=io.StringIO())
+        batch.refresh_from_db(); self.assertEqual(batch.status,PartyImportBatch.Status.EXPIRED)
+        self.assertEqual(batch.rows,[])
 
     def test_reorder_suggestion_prefills_a_reviewable_draft_purchase_order(self):
         from inventory.models import ReorderRule
