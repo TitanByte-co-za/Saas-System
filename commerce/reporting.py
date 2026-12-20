@@ -2,12 +2,14 @@ from datetime import timedelta
 from decimal import Decimal
 import csv
 import io
+from itertools import chain
 
 from django.db.models import Count, Sum, F, DecimalField, ExpressionWrapper, Value
+from django.db.models import Prefetch
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 
-from .models import GoodsReceipt, Party, PurchaseOrder, Quote, SalesOrder
+from .models import GoodsReceipt, Party, PurchaseOrder, PurchaseOrderLine, Quote, QuoteLine, SalesOrder, SalesOrderLine, SalesReturn, SalesReturnLine
 from inventory.models import StockMovement
 from inventory.services import reorder_recommendations, stock_availability_queryset
 from catalog.models import StockLocation
@@ -121,3 +123,60 @@ def party_directory_csv(organization, kind):
             safe.append(text)
         writer.writerow(safe)
     return output.getvalue()
+
+
+COMMERCIAL_EXPORT_COLUMNS=(
+    "record_type","record_id","line_id","status","created_at","reviewed_at","related_record_id",
+    "party_name","location_name","reason","product_code","product_description","quantity",
+    "quantity_received","restock_quantity","unit_price_amount_no_currency_or_tax","price_note",
+)
+
+
+def commercial_export_queryset(organization,kind):
+    """Return a tenant-scoped, chunk-iterable document queryset with line relations."""
+    if kind=="quotes":
+        lines=QuoteLine.objects.filter(product__organization=organization).select_related("product").prefetch_related("product__codes").order_by("pk")
+        return Quote.objects.filter(organization=organization,customer__organization=organization).select_related("customer").prefetch_related(Prefetch("lines",queryset=lines)).order_by("pk")
+    if kind=="orders":
+        lines=SalesOrderLine.objects.filter(product__organization=organization).select_related("product").prefetch_related("product__codes").order_by("pk")
+        return SalesOrder.objects.filter(organization=organization,customer__organization=organization,location__organization=organization).select_related("customer","location").prefetch_related(Prefetch("lines",queryset=lines)).order_by("pk")
+    if kind=="purchase-orders":
+        lines=PurchaseOrderLine.objects.filter(product__organization=organization).select_related("product").prefetch_related("product__codes").order_by("pk")
+        return PurchaseOrder.objects.filter(organization=organization,supplier__organization=organization,location__organization=organization).select_related("supplier","location").prefetch_related(Prefetch("lines",queryset=lines)).order_by("pk")
+    if kind=="returns":
+        lines=SalesReturnLine.objects.filter(order_line__product__organization=organization).select_related("order_line__product").prefetch_related("order_line__product__codes").order_by("pk")
+        return SalesReturn.objects.filter(organization=organization,order__organization=organization,order__customer__organization=organization,order__location__organization=organization).select_related("order__customer","order__location").prefetch_related(Prefetch("lines",queryset=lines)).order_by("pk")
+    raise ValueError("Unsupported commercial export.")
+
+
+def commercial_export_rows(organization,kind):
+    """Yield uniform document/line rows; an empty document still yields its header row."""
+    for record in commercial_export_queryset(organization,kind).iterator(chunk_size=50):
+        if kind=="quotes":
+            party=record.customer.name; location=""; reason=""; reviewed=""; related=""
+            price_note="Saved amount only; currency and tax are not configured."
+            line_rows=((line.pk,line.product.primary_code,line.description,line.quantity,"","",line.unit_price) for line in record.lines.all())
+        elif kind=="orders":
+            party=record.customer.name; location=record.location.name; reason=""; reviewed=""; related=str(record.source_quote_id or "")
+            price_note="Saved amount only; currency and tax are not configured."
+            line_rows=((line.pk,line.product.primary_code,line.description or line.product.name,line.quantity,"","",line.unit_price) for line in record.lines.all())
+        elif kind=="purchase-orders":
+            party=record.supplier.name; location=record.location.name; reason=""; reviewed=""; related=""
+            price_note="No purchase order unit price is stored."
+            line_rows=((line.pk,line.product.primary_code,line.description or line.product.name,line.quantity,line.quantity_received,"","") for line in record.lines.all())
+        else:
+            party=record.order.customer.name; location=record.order.location.name; reason=record.reason
+            reviewed=record.reviewed_at.isoformat() if record.reviewed_at else ""; related=str(record.order_id)
+            price_note="No return price, refund, currency, or tax amount is stored."
+            line_rows=((line.pk,line.order_line.product.primary_code,line.order_line.description or line.order_line.product.name,
+                line.quantity,"",line.restock_quantity,"") for line in record.lines.all())
+        line_rows=iter(line_rows)
+        first_line=next(line_rows,None)
+        if first_line is None:
+            line_rows=("","","","","","","")
+            line_rows=(line_rows,)
+        else:
+            line_rows=chain((first_line,),line_rows)
+        for line_id,code,description,quantity,received,restock,unit_price in line_rows:
+            yield (kind,str(record.pk),line_id,record.status,record.created_at.isoformat(),reviewed,related,
+                party,location,reason,code,description,quantity,received,restock,unit_price,price_note)

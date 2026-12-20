@@ -40,6 +40,76 @@ class CommerceWorkflowTests(TestCase):
     def order(self,q=5):
         return create_order(organization=self.org,actor=self.user,customer=self.customer,location=self.location,lines=[(self.product.pk,str(q),"2.50")])
 
+    def test_commercial_csv_exports_are_streamed_safe_tenant_scoped_and_keep_empty_documents(self):
+        from .models import Quote, QuoteLine, SalesOrderLine, PurchaseOrderLine, SalesReturnLine
+        self.customer.name=" =2+2"; self.customer.save(update_fields=("name",))
+        self.supplier.name="@Supplier"; self.supplier.save(update_fields=("name",))
+        quote=create_quote(organization=self.org,actor=self.user,customer=self.customer,lines=[(self.product.pk,"2","12.50")])
+        quote_line=quote.lines.get(); quote_line.description=" =HYPERLINK(\"x\")"; quote_line.save(update_fields=("description",))
+        empty_quote=Quote.objects.create(organization=self.org,customer=self.customer,created_by=self.user)
+        order=self.order(2); order_line=order.lines.get(); order_line.description="+Order detail"; order_line.save(update_fields=("description",))
+        empty_order=SalesOrder.objects.create(organization=self.org,customer=self.customer,location=self.location,created_by=self.user)
+        purchase=create_purchase_order(organization=self.org,actor=self.user,supplier=self.supplier,location=self.location,lines=[(self.product.pk,"4")])
+        purchase_line=purchase.lines.get(); purchase_line.description="-Purchase description"; purchase_line.save(update_fields=("description",))
+        empty_purchase=PurchaseOrder.objects.create(organization=self.org,supplier=self.supplier,location=self.location,created_by=self.user)
+        dispatch_order(organization=self.org,actor=self.user,order=order,idempotency_key=uuid.uuid4(),quantities={order_line.pk:"1"})
+        returned,_=create_sales_return(organization=self.org,actor=self.user,order_id=order.pk,order_line_id=order_line.pk,
+            quantity="1",reason="@Return reason",idempotency_key=uuid.uuid4())
+        empty_return=SalesReturn.objects.create(organization=self.org,order=order,idempotency_key=uuid.uuid4(),
+            request_fingerprint="a"*64,reason="Empty return",created_by=self.user)
+
+        foreign=Organization.objects.create(name="Foreign workspace")
+        foreign_user=User.objects.create_user(username="commercial-export-foreign",password="test-pass-12345")
+        Membership.objects.create(user=foreign_user,organization=foreign,role=Membership.Role.OWNER)
+        foreign_category=Category.objects.create(organization=foreign,name="Other parts",code_prefix="OTH")
+        foreign_product=create_product(organization=foreign,actor=foreign_user,category=foreign_category,name="Foreign part")
+        foreign_location=StockLocation.objects.create(organization=foreign,name="Foreign warehouse",code="FOREIGN")
+        foreign_customer=Party.objects.create(organization=foreign,kind=Party.Kind.CUSTOMER,name="FOREIGN_CUSTOMER")
+        foreign_supplier=Party.objects.create(organization=foreign,kind=Party.Kind.SUPPLIER,name="FOREIGN_SUPPLIER")
+        secret=create_product(organization=foreign,actor=foreign_user,category=foreign_category,name="Secret foreign item",existing_code="SECRET999")
+        QuoteLine.objects.create(quote=empty_quote,product=secret,description="Foreign tenant line",quantity=Decimal("1"),unit_price=Decimal("9.99"))
+        Quote.objects.create(organization=self.org,customer=foreign_customer,created_by=self.user)
+        foreign_quote=Quote.objects.create(organization=foreign,customer=foreign_customer,created_by=foreign_user)
+        foreign_order=SalesOrder.objects.create(organization=foreign,customer=foreign_customer,location=foreign_location,created_by=foreign_user)
+        foreign_purchase=PurchaseOrder.objects.create(organization=foreign,supplier=foreign_supplier,location=foreign_location,created_by=foreign_user)
+        foreign_return=SalesReturn.objects.create(organization=foreign,order=foreign_order,idempotency_key=uuid.uuid4(),
+            request_fingerprint="b"*64,reason="Foreign return",created_by=foreign_user)
+        self.client.force_login(self.user)
+        cases=(
+            ("quote_export",quote.pk,empty_quote.pk,"FOREIGN_CUSTOMER"),
+            ("order_export",order.pk,empty_order.pk,"FOREIGN_CUSTOMER"),
+            ("purchase_order_export",purchase.pk,empty_purchase.pk,"FOREIGN_SUPPLIER"),
+            ("sales_return_export",returned.pk,empty_return.pk,"FOREIGN_CUSTOMER"),
+        )
+        for list_route,export_route in (("quote_list","quote_export"),("order_list","order_export"),
+                ("purchase_order_list","purchase_order_export"),("sales_return_list","sales_return_export")):
+            self.assertContains(self.client.get(reverse(list_route)),reverse(export_route))
+        for route,expected_id,empty_id,foreign_name in cases:
+            with self.subTest(route=route):
+                response=self.client.get(reverse(route))
+                self.assertTrue(response.streaming)
+                self.assertEqual(response["Cache-Control"],"private, no-store")
+                raw=b"".join(response.streaming_content).decode("utf-8")
+                rows=list(csv.DictReader(io.StringIO(raw)))
+                self.assertEqual(len(rows),2)
+                self.assertEqual({row["record_id"] for row in rows},{str(expected_id),str(empty_id)})
+                self.assertTrue(all(row["product_code"]=="" for row in rows if row["record_id"]==str(empty_id)))
+                self.assertNotIn(foreign_name,raw)
+                self.assertIn("unit_price_amount_no_currency_or_tax",raw.splitlines()[0])
+                self.assertNotIn("FOREIGN",raw)
+                self.assertNotIn("SECRET999",raw)
+                self.assertNotIn("Secret foreign item",raw)
+        quote_csv=b"".join(self.client.get(reverse("quote_export")).streaming_content).decode("utf-8")
+        self.assertIn("' =HYPERLINK",quote_csv)
+        self.assertIn("' =2+2",quote_csv)
+        order_csv=b"".join(self.client.get(reverse("order_export")).streaming_content).decode("utf-8")
+        self.assertIn("'+Order detail",order_csv)
+        po_csv=b"".join(self.client.get(reverse("purchase_order_export")).streaming_content).decode("utf-8")
+        self.assertIn("'-Purchase description",po_csv)
+        self.assertIn("No purchase order unit price is stored.",po_csv)
+        return_csv=b"".join(self.client.get(reverse("sales_return_export")).streaming_content).decode("utf-8")
+        self.assertIn("'@Return reason",return_csv)
+
     def test_order_reserves_without_changing_physical_balance(self):
         order=self.order()
         self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,Decimal("10.000"))

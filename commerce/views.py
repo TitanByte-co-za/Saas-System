@@ -1,8 +1,9 @@
 from decimal import Decimal
+import csv
 from django.contrib import messages
 from django.core.paginator import Paginator
 from django.db import IntegrityError
-from django.http import HttpResponse
+from django.http import Http404, HttpResponse, StreamingHttpResponse
 from django.db.models import Q
 from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.cache import never_cache
@@ -13,6 +14,38 @@ from inventory.services import StockError
 from .forms import PartyForm, PartyImportUploadForm, SalesOrderForm, DispatchForm, BulkLineQuantityForm, QuoteForm, QuoteConvertForm, PurchaseOrderForm, ReceiveForm
 from .models import Party, Quote, SalesOrder, SalesOrderLine, PurchaseOrder, PurchaseOrderLine
 from .services import CommerceError, create_order, cancel_order, dispatch_order, create_quote, accept_quote, mark_quote_sent, convert_quote_to_order, create_purchase_order, approve_purchase_order, receive_purchase_order
+
+class _CsvEcho:
+    def write(self,value):
+        return value
+
+@membership_required()
+@require_GET
+def commercial_records_export(request,kind):
+    """Stream one type of this tenant's saved commercial documents and lines."""
+    from django.utils.text import slugify
+    from .reporting import COMMERCIAL_EXPORT_COLUMNS, commercial_export_rows
+    if kind not in {"quotes","orders","purchase-orders","returns"}:
+        raise Http404
+    organization=request.membership.organization
+    writer=csv.writer(_CsvEcho())
+    def rows():
+        from imports.services import csv_safe
+        yield writer.writerow(COMMERCIAL_EXPORT_COLUMNS)
+        for values in commercial_export_rows(organization,kind):
+            safe=[]
+            for value in values:
+                # Amount and quantity fields are numeric and must remain usable as numbers.
+                if isinstance(value,(int,Decimal)):
+                    safe.append(value)
+                else:
+                    safe.append(csv_safe(value))
+            yield writer.writerow(safe)
+    response=StreamingHttpResponse(rows(),content_type="text/csv; charset=utf-8")
+    response["Content-Disposition"]=f'attachment; filename="{slugify(organization.name) or "workspace"}-{kind}.csv"'
+    response["X-Content-Type-Options"]="nosniff"
+    response["Cache-Control"]="private, no-store"
+    return response
 
 def _party_urls(kind):
     return ("customer_list", "customer_create", "customer_edit") if kind == Party.Kind.CUSTOMER else ("supplier_list", "supplier_create", "supplier_edit")
