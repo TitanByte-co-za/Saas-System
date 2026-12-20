@@ -57,13 +57,24 @@ def transaction_create(request):
 
 @membership_required()
 def reorder_list(request):
+    from django.core import signing
     from .models import ReorderRule
     from .services import reorder_recommendations
     organization = request.membership.organization
     rules = ReorderRule.objects.filter(organization=organization).select_related("product", "location")
+    recommendations = reorder_recommendations(organization)
+    for item in recommendations:
+        item["suggestion_token"] = signing.dumps({
+            "organization": organization.pk,
+            "rule": item["rule"].pk,
+            "product": item["rule"].product_id,
+            "location": item["rule"].location_id,
+            "quantity": format(item["suggested_quantity"], "f"),
+            "position": format(item["inventory_position"], "f"),
+        }, salt="stocksystem.reorder-suggestion", compress=True)
     return render(request, "inventory/reorder_list.html", {
         "rules": rules,
-        "recommendations": reorder_recommendations(organization),
+        "recommendations": recommendations,
         "can_manage_rules": request.membership.role in ("owner", "admin", "manager"),
     })
 

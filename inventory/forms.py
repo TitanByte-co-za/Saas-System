@@ -1,12 +1,13 @@
 import uuid
 from decimal import Decimal, InvalidOperation
 from django import forms
-from catalog.models import Product, StockLocation
+from catalog.models import Product, ProductCode, StockLocation
 from .models import StocktakeLine
 
 class StockTransactionForm(forms.Form):
     kind = forms.ChoiceField(choices=(("receive", "Receive stock"), ("issue", "Issue stock"), ("adjust", "Adjustment"), ("transfer", "Transfer")))
-    product = forms.ModelChoiceField(queryset=Product.objects.none())
+    scan_code = forms.CharField(max_length=64, required=False, label="Scan product code", help_text="Use a keyboard barcode scanner or type a primary or alternate stock code.", widget=forms.TextInput(attrs={"autofocus": True, "autocomplete": "off"}))
+    product = forms.ModelChoiceField(queryset=Product.objects.none(), required=False)
     source_location = forms.ModelChoiceField(queryset=StockLocation.objects.none(), label="Location")
     destination_location = forms.ModelChoiceField(queryset=StockLocation.objects.none(), required=False, label="Destination location")
     quantity = forms.CharField(max_length=24, help_text="Use a positive quantity. For an adjustment, prefix a reduction with a minus sign.")
@@ -14,6 +15,7 @@ class StockTransactionForm(forms.Form):
     idempotency_key = forms.UUIDField(widget=forms.HiddenInput)
     def __init__(self, *args, organization, **kwargs):
         super().__init__(*args, **kwargs)
+        self.organization = organization
         if not self.is_bound:
             self.initial = {**self.initial, "idempotency_key": uuid.uuid4()}
         self.fields["product"].queryset = Product.objects.filter(organization=organization, is_archived=False)
@@ -31,6 +33,21 @@ class StockTransactionForm(forms.Form):
         return value
     def clean(self):
         cleaned = super().clean()
+        scan_code = cleaned.get("scan_code", "").strip()
+        if scan_code:
+            normalized = "".join(scan_code.split()).upper()
+            product_code = ProductCode.objects.filter(
+                organization=self.organization, code=normalized,
+                product__organization=self.organization, product__is_archived=False,
+            ).select_related("product").first()
+            if product_code is None:
+                self.add_error("scan_code", "No active product has this stock code in the current workspace.")
+            elif cleaned.get("product") and cleaned["product"].pk != product_code.product_id:
+                self.add_error("scan_code", "The scanned code does not match the selected product.")
+            else:
+                cleaned["product"] = product_code.product
+        elif not cleaned.get("product"):
+            self.add_error("product", "Choose a product or scan its stock code.")
         if cleaned.get("kind") == "transfer":
             target = cleaned.get("destination_location")
             if target is None:

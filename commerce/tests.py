@@ -1,6 +1,7 @@
 import uuid
 from decimal import Decimal
 from django.contrib.auth.models import User
+from django.core import signing
 from django.test import Client, TestCase, TransactionTestCase, skipUnlessDBFeature
 from django.urls import reverse
 from django.db import connections, IntegrityError, transaction
@@ -14,7 +15,7 @@ from inventory.services import InsufficientStock, apply_stock_transaction
 from .models import Party, PurchaseOrder, PurchaseOrderLine, Quote, SalesOrder, SalesReturn
 from .services import (CommerceError, approve_purchase_order, cancel_order, create_order,
                        dispatch_order, receive_purchase_order, create_quote, accept_quote, convert_quote_to_order,
-                       create_sales_return, approve_sales_return, reject_sales_return)
+                       create_sales_return, approve_sales_return, reject_sales_return, create_purchase_order)
 from .reporting import operational_report
 
 class CommerceWorkflowTests(TestCase):
@@ -69,6 +70,18 @@ class CommerceWorkflowTests(TestCase):
     def test_amounts_are_bounded_by_decimal_storage_precision(self):
         with self.assertRaises(CommerceError): self.order("1000000000000000")
         with self.assertRaises(CommerceError): create_quote(organization=self.org,actor=self.user,customer=self.customer,lines=[(self.product.pk,"1","10000000000000000.00")])
+
+    def test_sales_and_purchase_lines_keep_product_description_snapshot(self):
+        direct=self.order(2)
+        quote=create_quote(organization=self.org,actor=self.user,customer=self.customer,lines=[(self.product.pk,"1","2.50")])
+        accept_quote(organization=self.org,actor=self.user,quote=quote)
+        po=create_purchase_order(organization=self.org,actor=self.user,supplier=self.supplier,location=self.location,lines=[(self.product.pk,"3")])
+        self.product.name="Renamed filter"; self.product.save(update_fields=("name",))
+        converted=convert_quote_to_order(organization=self.org,actor=self.user,quote=quote,location=self.location)
+        self.assertEqual(direct.lines.get().description,"Filter")
+        self.assertEqual(po.lines.get().description,"Filter")
+        self.assertEqual(quote.lines.get().description,"Filter")
+        self.assertEqual(converted.lines.get().description,"Filter")
 
     def test_operations_report_is_tenant_scoped_and_uses_live_operational_data(self):
         order=self.order(2)
@@ -258,12 +271,59 @@ class CommerceWorkflowTests(TestCase):
         page=self.client.get(reverse("reorder_list"))
         self.assertEqual(page.status_code,200)
         suggestion=page.context["recommendations"][0]
-        response=self.client.get(f"/commerce/purchases/new/?product={self.product.pk}&location={self.location.pk}&quantity={suggestion['suggested_quantity']}")
+        response=self.client.get(reverse("purchase_order_create"),{"suggestion":suggestion["suggestion_token"]})
         self.assertEqual(response.status_code,200)
-        self.assertEqual(response.context["form"]["product"].value(),str(self.product.pk))
-        self.assertEqual(response.context["form"]["location"].value(),str(self.location.pk))
-        self.assertEqual(response.context["form"]["quantity"].value(),str(suggestion["suggested_quantity"]))
+        self.assertEqual(response.context["form"]["product"].value(),self.product.pk)
+        self.assertEqual(response.context["form"]["location"].value(),self.location.pk)
+        self.assertEqual(response.context["form"]["quantity"].value(),suggestion["suggested_quantity"])
+        response=self.client.post(reverse("purchase_order_create"),{
+            "supplier":self.supplier.pk,"location":self.location.pk,"product":self.product.pk,
+            "quantity":str(suggestion["suggested_quantity"]),"suggestion_token":suggestion["suggestion_token"],
+        })
+        self.assertEqual(response.status_code,302)
+        line=PurchaseOrder.objects.get().lines.get()
+        self.assertEqual(line.reorder_rule_id,suggestion["rule"].pk)
+        self.assertEqual(line.suggested_quantity,suggestion["suggested_quantity"])
+        self.assertEqual(line.suggested_position,suggestion["inventory_position"])
+        self.assertEqual(line.order.status,PurchaseOrder.Status.DRAFT)
+
+    def test_assisted_purchase_creation_rejects_stale_signed_suggestion(self):
+        from inventory.models import ReorderRule
+        self.client.force_login(self.user)
+        ReorderRule.objects.create(organization=self.org,product=self.product,location=self.location,reorder_point=11,target_level=15)
+        suggestion=self.client.get(reverse("reorder_list")).context["recommendations"][0]
+        apply_stock_transaction(organization=self.org,actor=self.user,product_id=self.product.pk,kind="receive",changes=[(self.location,Decimal("1"))],reason="Receipt",idempotency_key=uuid.uuid4())
+        response=self.client.post(reverse("purchase_order_create"),{
+            "supplier":self.supplier.pk,"location":self.location.pk,"product":self.product.pk,
+            "quantity":str(suggestion["suggested_quantity"]),"suggestion_token":suggestion["suggestion_token"],
+        })
+        self.assertEqual(response.status_code,200)
+        self.assertContains(response,"Stock changed after this suggestion was shown")
         self.assertFalse(PurchaseOrder.objects.exists())
+
+    def test_assisted_approval_rejects_changes_after_draft_or_other_po_approval(self):
+        from inventory.models import ReorderRule
+        ReorderRule.objects.create(organization=self.org,product=self.product,location=self.location,reorder_point=11,target_level=15)
+        self.client.force_login(self.user)
+        suggestion=self.client.get(reverse("reorder_list")).context["recommendations"][0]
+        assisted=create_purchase_order(organization=self.org,actor=self.user,supplier=self.supplier,location=self.location,lines=[(self.product.pk,suggestion["suggested_quantity"])],suggestion_token=suggestion["suggestion_token"])
+        manual=create_purchase_order(organization=self.org,actor=self.user,supplier=self.supplier,location=self.location,lines=[(self.product.pk,"2")])
+        approve_purchase_order(organization=self.org,actor=self.user,order=manual)
+        with self.assertRaisesMessage(CommerceError,"Replenishment changed"):
+            approve_purchase_order(organization=self.org,actor=self.user,order=assisted)
+        assisted.refresh_from_db(); self.assertEqual(assisted.status,PurchaseOrder.Status.DRAFT)
+
+    def test_assisted_approval_rejects_draft_quantity_changed_after_creation(self):
+        from inventory.models import ReorderRule
+        self.client.force_login(self.user)
+        ReorderRule.objects.create(organization=self.org,product=self.product,location=self.location,reorder_point=11,target_level=15)
+        suggestion=self.client.get(reverse("reorder_list"))
+        item=suggestion.context["recommendations"][0]
+        assisted=create_purchase_order(organization=self.org,actor=self.user,supplier=self.supplier,location=self.location,lines=[(self.product.pk,item["suggested_quantity"])],suggestion_token=item["suggestion_token"])
+        line=assisted.lines.get(); line.quantity+=Decimal("1"); line.save(update_fields=("quantity",))
+        with self.assertRaisesMessage(CommerceError,"Replenishment changed"):
+            approve_purchase_order(organization=self.org,actor=self.user,order=assisted)
+        assisted.refresh_from_db(); self.assertEqual(assisted.status,PurchaseOrder.Status.DRAFT)
 
     def test_supplier_choices_and_party_routes_are_tenant_scoped(self):
         other=Organization.objects.create(name="Other tenant")
@@ -380,3 +440,29 @@ class CommerceConcurrencyTests(TransactionTestCase):
         self.assertEqual(outcomes.count(True),1)
         self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,Decimal("5.000"))
         self.assertEqual(StockMovement.objects.filter(kind="receive",transaction__reason=f"Customer return #{record.pk} inspection").count(),1)
+
+    def test_concurrent_assisted_purchase_approvals_do_not_double_commit_one_suggestion(self):
+        from inventory.models import ReorderRule
+        from inventory.services import reorder_recommendations
+        rule=ReorderRule.objects.create(organization=self.org,product=self.product,location=self.location,reorder_point=6,target_level=10)
+        recommendation=reorder_recommendations(self.org)[0]
+        token=signing.dumps({
+            "organization":self.org.pk,"rule":rule.pk,"product":self.product.pk,"location":self.location.pk,
+            "quantity":format(recommendation["suggested_quantity"],"f"),"position":format(recommendation["inventory_position"],"f"),
+        },salt="stocksystem.reorder-suggestion",compress=True)
+        po1=create_purchase_order(organization=self.org,actor=self.user,supplier=Party.objects.create(organization=self.org,kind=Party.Kind.SUPPLIER,name="Concurrent vendor"),location=self.location,lines=[(self.product.pk,recommendation["suggested_quantity"])],suggestion_token=token)
+        po2=create_purchase_order(organization=self.org,actor=self.user,supplier=po1.supplier,location=self.location,lines=[(self.product.pk,recommendation["suggested_quantity"])],suggestion_token=token)
+        barrier=Barrier(2)
+        def approve(order_id):
+            try:
+                barrier.wait(timeout=10)
+                approve_purchase_order(organization=self.org,actor=self.user,order=PurchaseOrder.objects.get(pk=order_id))
+                return True
+            except CommerceError:
+                return False
+            finally:
+                connections.close_all()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes=list(pool.map(approve,(po1.pk,po2.pk)))
+        self.assertEqual(outcomes.count(True),1)
+        self.assertEqual(PurchaseOrder.objects.filter(organization=self.org,status=PurchaseOrder.Status.APPROVED).count(),1)

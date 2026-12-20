@@ -53,6 +53,7 @@ class SalesOrder(models.Model):
 class SalesOrderLine(models.Model):
     order=models.ForeignKey(SalesOrder,on_delete=models.CASCADE,related_name="lines")
     product=models.ForeignKey(Product,on_delete=models.PROTECT)
+    description=models.CharField(max_length=240,blank=True,default="")
     quantity=models.DecimalField(max_digits=18,decimal_places=3)
     unit_price=models.DecimalField(max_digits=18,decimal_places=2)
 
@@ -73,8 +74,17 @@ class PurchaseOrder(models.Model):
 class PurchaseOrderLine(models.Model):
     order=models.ForeignKey(PurchaseOrder,on_delete=models.CASCADE,related_name="lines")
     product=models.ForeignKey(Product,on_delete=models.PROTECT)
+    description=models.CharField(max_length=240,blank=True,default="")
     quantity=models.DecimalField(max_digits=18,decimal_places=3)
     quantity_received=models.DecimalField(max_digits=18,decimal_places=3,default=0)
+    reorder_rule=models.ForeignKey("inventory.ReorderRule",on_delete=models.PROTECT,null=True,blank=True,related_name="assisted_purchase_lines")
+    suggested_quantity=models.DecimalField(max_digits=18,decimal_places=3,null=True,blank=True)
+    suggested_position=models.DecimalField(max_digits=18,decimal_places=3,null=True,blank=True)
+    class Meta:
+        constraints=[
+            models.CheckConstraint(condition=models.Q(reorder_rule__isnull=True,suggested_quantity__isnull=True,suggested_position__isnull=True) | models.Q(reorder_rule__isnull=False,suggested_quantity__isnull=False,suggested_position__isnull=False),name="po_suggestion_snapshot_complete"),
+            models.CheckConstraint(condition=models.Q(suggested_quantity__isnull=True) | models.Q(suggested_quantity__gt=0),name="po_suggestion_quantity_positive"),
+        ]
 
 class DispatchRequest(models.Model):
     organization=models.ForeignKey(Organization,on_delete=models.CASCADE,related_name="dispatch_requests")

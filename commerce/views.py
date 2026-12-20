@@ -183,15 +183,24 @@ def purchase_order_list(request):
 @require_http_methods(["GET","POST"])
 def purchase_order_create(request):
     org=request.membership.organization
-    initial={key:request.GET.get(key) for key in ("product","location","quantity") if request.GET.get(key)}
+    token=(request.POST.get("suggestion_token") if request.method=="POST" else request.GET.get("suggestion")) or ""
+    initial={"suggestion_token":token} if token else {}
+    if token and request.method=="GET":
+        from .services import load_reorder_suggestion
+        try:
+            snapshot=load_reorder_suggestion(token,org)
+        except CommerceError as exc:
+            messages.warning(request,str(exc))
+        else:
+            initial.update({"product":snapshot["product"],"location":snapshot["location"],"quantity":snapshot["quantity"]})
     form=PurchaseOrderForm(request.POST or None,organization=org,initial=initial)
     if request.method=="POST" and form.is_valid():
         d=form.cleaned_data
-        try: order=create_purchase_order(organization=org,actor=request.user,supplier=d["supplier"],location=d["location"],lines=d["lines"])
+        try: order=create_purchase_order(organization=org,actor=request.user,supplier=d["supplier"],location=d["location"],lines=d["lines"],suggestion_token=d["suggestion_token"] or None)
         except CommerceError as exc: form.add_error(None,str(exc))
         else: messages.success(request,"Draft purchase order created. Approve it before receiving stock."); return redirect("purchase_order_list")
     has_suppliers=Party.objects.filter(organization=org,kind=Party.Kind.SUPPLIER,is_archived=False).exists()
-    return render(request,"commerce/purchase_order_form.html",{"form":form,"has_suppliers":has_suppliers})
+    return render(request,"commerce/purchase_order_form.html",{"form":form,"has_suppliers":has_suppliers,"assisted":bool(token)})
 
 @membership_required(WRITE_ROLES)
 @require_http_methods(["POST"])

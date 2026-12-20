@@ -105,6 +105,36 @@ class InventoryTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(StockTransaction.objects.count(), 0)
 
+    def test_scanner_input_resolves_primary_and_alternate_codes(self):
+        from catalog.models import ProductCode
+        ProductCode.objects.create(organization=self.organization,product=self.product,code="ALT-FILTER",source="alternate")
+        self.client.force_login(self.user)
+        for code in (self.product.primary_code,"alt-filter"):
+            response=self.client.post(reverse("transaction_create"),{
+                "kind":"receive","scan_code":code,"source_location":self.location.pk,
+                "quantity":"1","reason":"Scanned receipt","idempotency_key":str(uuid.uuid4()),
+            })
+            self.assertEqual(response.status_code,302)
+        self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,Decimal("2.000"))
+
+    def test_scanner_rejects_unknown_foreign_or_mismatched_codes(self):
+        other=Organization.objects.create(name="Other scan tenant")
+        other_user=User.objects.create_user(username="scanner-other",password="test-pass-12345")
+        Membership.objects.create(user=other_user,organization=other,role=Membership.Role.OWNER)
+        other_category=Category.objects.create(organization=other,name="Other",code_prefix="OTH")
+        foreign_product=create_product(organization=other,actor=other_user,category=other_category,name="Foreign")
+        other_product=create_product(organization=self.organization,actor=self.user,category=self.product.category,name="Other local")
+        self.client.force_login(self.user)
+        base={"kind":"receive","source_location":self.location.pk,"quantity":"1","reason":"Scanner","idempotency_key":str(uuid.uuid4())}
+        for code in ("UNKNOWN-001",foreign_product.primary_code):
+            response=self.client.post(reverse("transaction_create"),{**base,"scan_code":code})
+            self.assertEqual(response.status_code,200)
+            self.assertIn("scan_code",response.context["form"].errors)
+        response=self.client.post(reverse("transaction_create"),{**base,"scan_code":self.product.primary_code,"product":other_product.pk})
+        self.assertEqual(response.status_code,200)
+        self.assertIn("scan_code",response.context["form"].errors)
+        self.assertEqual(StockTransaction.objects.count(),0)
+
 class ReorderRuleTests(TestCase):
     def setUp(self):
         self.user=User.objects.create_user(username="reorder-owner",password="test-pass-12345")

@@ -2,12 +2,13 @@ from decimal import Decimal, InvalidOperation
 import hashlib, json, uuid
 from django.db import transaction
 from django.db.models import Sum, F
+from django.core import signing
 from django.utils import timezone
 from accounts.models import Membership, Organization
 from accounts.services import STOCK_ROLES
 from catalog.models import Product
 from inventory.models import StockBalance, StockReservation, StockTransaction
-from inventory.services import apply_stock_transaction, InsufficientStock
+from inventory.services import apply_stock_transaction, InsufficientStock, reorder_recommendations
 from .models import Party, Quote, QuoteLine, SalesOrder, SalesOrderLine, PurchaseOrder, DispatchRequest, PurchaseOrderLine, GoodsReceipt, GoodsReceiptLine, SalesReturn, SalesReturnLine
 
 class CommerceError(Exception):
@@ -38,7 +39,14 @@ def create_order(*, organization, actor, customer, location, lines, source_quote
     order=SalesOrder.objects.create(organization=organization,customer=customer,location=location,created_by=actor,source_quote=source_quote)
     if not lines: raise CommerceError("An order needs at least one line.")
     seen_products=set()
-    for product_id, raw_quantity, raw_price in lines:
+    for entry in lines:
+        if len(entry)==3:
+            product_id,raw_quantity,raw_price=entry
+            description=None
+        elif len(entry)==4:
+            product_id,raw_quantity,raw_price,description=entry
+        else:
+            raise CommerceError("Order line is invalid.")
         product=Product.objects.filter(pk=product_id,organization=organization,is_archived=False).first()
         q,p=_amount(raw_quantity,scale=3,maximum=MAX_QUANTITY),_amount(raw_price,scale=2,maximum=MAX_PRICE)
         if not product or product_id in seen_products or q<=0 or p<0:
@@ -50,7 +58,8 @@ def create_order(*, organization, actor, customer, location, lines, source_quote
         fulfilled=StockReservation.objects.filter(organization=organization,product=product,location=location).aggregate(n=Sum("quantity_fulfilled"))["n"] or Decimal("0")
         released=StockReservation.objects.filter(organization=organization,product=product,location=location).aggregate(n=Sum("quantity_released"))["n"] or Decimal("0")
         if available-reserved+fulfilled+released < q: raise InsufficientStock("Not enough available stock to reserve this order.")
-        SalesOrderLine.objects.create(order=order,product=product,quantity=q,unit_price=p)
+        line_description=description.strip() if isinstance(description,str) and description.strip() else product.name
+        SalesOrderLine.objects.create(order=order,product=product,description=line_description[:240],quantity=q,unit_price=p)
         StockReservation.objects.create(organization=organization,sales_order=order,product=product,location=location,quantity_reserved=q)
     return order
 
@@ -92,7 +101,7 @@ def convert_quote_to_order(*,organization,actor,quote,location):
     quote=Quote.objects.select_for_update().get(pk=quote.pk,organization=organization)
     if quote.status!=Quote.Status.ACCEPTED: raise CommerceError("Accept the quote before converting it.")
     if hasattr(quote,"converted_order"): raise CommerceError("This quote has already become an order.")
-    return create_order(organization=organization,actor=actor,customer=quote.customer,location=location,lines=[(l.product_id,l.quantity,l.unit_price) for l in quote.lines.all()],source_quote=quote)
+    return create_order(organization=organization,actor=actor,customer=quote.customer,location=location,lines=[(l.product_id,l.quantity,l.unit_price,l.description) for l in quote.lines.all()],source_quote=quote)
 
 @transaction.atomic
 def cancel_order(*,organization,actor,order):
@@ -132,25 +141,89 @@ def dispatch_order(*,organization,actor,order,idempotency_key,quantities):
         order.status=SalesOrder.Status.COMPLETE; order.save(update_fields=["status"])
     return completed
 
+def load_reorder_suggestion(token, organization):
+    try:
+        data=signing.loads(token,salt="stocksystem.reorder-suggestion",max_age=3600)
+        snapshot={
+            "organization":int(data["organization"]), "rule":int(data["rule"]),
+            "product":int(data["product"]), "location":int(data["location"]),
+            "quantity":Decimal(data["quantity"]), "position":Decimal(data["position"]),
+        }
+        if any(snapshot[key]<=0 for key in ("organization","rule","product","location")) or not snapshot["quantity"].is_finite() or not snapshot["position"].is_finite():
+            raise ValueError
+    except (signing.BadSignature,signing.SignatureExpired,KeyError,TypeError,ValueError,InvalidOperation,OverflowError) as error:
+        raise CommerceError("This replenishment link is invalid or expired. Return to Replenishment and create a fresh draft.") from error
+    if snapshot["organization"]!=organization.pk:
+        raise CommerceError("This replenishment suggestion belongs to another workspace.")
+    return snapshot
+
 @transaction.atomic
 def approve_purchase_order(*,organization,actor,order):
     _authorize(organization,actor)
     order=PurchaseOrder.objects.select_for_update().get(pk=order.pk,organization=organization,status=PurchaseOrder.Status.DRAFT)
+    from inventory.models import ReorderRule, StockBalance
+    lines=list(order.lines.select_for_update().order_by("product_id"))
+    rule_ids=sorted({line.reorder_rule_id for line in lines if line.reorder_rule_id})
+    rules={rule.pk:rule for rule in ReorderRule.objects.select_for_update().filter(organization=organization,pk__in=rule_ids).order_by("pk")}
+    # Every approval path locks all affected balances. This serializes approved
+    # inbound changes with other approvals, stock writes, and assisted checks.
+    balances=[]
+    for line in lines:
+        balance,_=StockBalance.objects.get_or_create(organization=organization,product=line.product,location=order.location)
+        balances.append((line.product_id,balance.pk))
+    for _,balance_id in sorted(set(balances)):
+        StockBalance.objects.select_for_update().get(pk=balance_id)
+    if rule_ids:
+        live={entry["rule"].pk:entry for entry in reorder_recommendations(organization)}
+        for line in lines:
+            if not line.reorder_rule_id:
+                continue
+            rule=rules.get(line.reorder_rule_id)
+            suggestion=live.get(line.reorder_rule_id)
+            if (rule is None or not rule.is_enabled or rule.product_id!=line.product_id or rule.location_id!=order.location_id
+                or line.suggested_quantity is None or line.suggested_position is None or suggestion is None
+                or line.quantity!=line.suggested_quantity
+                or suggestion["suggested_quantity"]!=line.suggested_quantity
+                or suggestion["inventory_position"]!=line.suggested_position):
+                raise CommerceError("Replenishment changed since this draft was prepared. Cancel it and prepare a fresh draft from current suggestions.")
     order.status=PurchaseOrder.Status.APPROVED; order.approved_by=actor; order.save(update_fields=["status","approved_by"])
     return order
 
 @transaction.atomic
-def create_purchase_order(*,organization,actor,supplier,location,lines):
+def create_purchase_order(*,organization,actor,supplier,location,lines,suggestion_token=None):
     _authorize(organization,actor)
     if supplier.organization_id!=organization.id or supplier.kind!=Party.Kind.SUPPLIER or supplier.is_archived or location.organization_id!=organization.id or not location.is_active or not lines:
         raise CommerceError("A purchase order needs an active supplier, location, and at least one line.")
+    snapshot=load_reorder_suggestion(suggestion_token,organization) if suggestion_token else None
+    suggested_rule=None
+    if snapshot:
+        from inventory.models import ReorderRule
+        suggested_rule=ReorderRule.objects.select_for_update().filter(
+            pk=snapshot["rule"],organization=organization,is_enabled=True,
+            product_id=snapshot["product"],location_id=snapshot["location"],
+        ).first()
+        if suggested_rule is None or location.pk!=snapshot["location"]:
+            raise CommerceError("The product, location, or reorder rule no longer matches this suggestion.")
+        current={entry["rule"].pk:entry for entry in reorder_recommendations(organization)}.get(suggested_rule.pk)
+        if current is None or current["suggested_quantity"]!=snapshot["quantity"] or current["inventory_position"]!=snapshot["position"]:
+            raise CommerceError("Stock changed after this suggestion was shown. Return to Replenishment and prepare a fresh draft.")
     order=PurchaseOrder.objects.create(organization=organization,supplier=supplier,location=location,created_by=actor)
     seen=set()
     for product_id,raw_quantity in lines:
         product=Product.objects.filter(pk=product_id,organization=organization,is_archived=False).first(); q=_amount(raw_quantity,scale=3,maximum=MAX_QUANTITY)
         if not product or product_id in seen or q<=0:
             raise CommerceError("Purchase order line is invalid.")
-        seen.add(product_id); PurchaseOrderLine.objects.create(order=order,product=product,quantity=q)
+        seen.add(product_id)
+        if snapshot and product.pk==snapshot["product"] and q!=snapshot["quantity"]:
+            raise CommerceError("Assisted purchase quantity must match the signed replenishment suggestion. Create a regular draft to choose another amount.")
+        PurchaseOrderLine.objects.create(
+            order=order,product=product,description=product.name[:240],quantity=q,
+            reorder_rule=suggested_rule if snapshot and product.pk==snapshot["product"] else None,
+            suggested_quantity=snapshot["quantity"] if snapshot and product.pk==snapshot["product"] else None,
+            suggested_position=snapshot["position"] if snapshot and product.pk==snapshot["product"] else None,
+        )
+    if snapshot and snapshot["product"] not in seen:
+        raise CommerceError("Assisted draft must include the suggested product.")
     return order
 
 @transaction.atomic

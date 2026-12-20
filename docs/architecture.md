@@ -11,12 +11,12 @@ Hosted databases are PostgreSQL. SQLite is supported for local development and f
 | Module | Responsibility | Current limits |
 | --- | --- | --- |
 | `accounts` | Users, organizations, memberships, roles, active organization context | Self-service signup is local-development only; owners/admins can manage existing accounts and create one-time expiring invitation links. Links are shared manually; no email delivery or password reset. Login failure throttling uses hashed identifiers in the database |
-| `catalog` | Categories, stable products, unified primary/alternate identifiers, locations | One unit per product; no variants, suppliers, bulk edit, or barcode workflows |
-| `inventory` | Per-location balance projection, transaction header, append-only signed movements, reservations, stocktakes and threshold-based reorder rules | Receive, issue, adjust, transfer, guided single-location bulk-entry counts, ledger reconciliation, and live advisory replenishment; no camera/barcode scan flow, returns, notifications, or background processing |
+| `catalog` | Categories, stable products, unified primary/alternate identifiers, locations | One unit per product; no variants, supplier links, bulk edit, camera QR scan, or label printing |
+| `inventory` | Per-location balance projection, transaction header, append-only signed movements, reservations, stocktakes and threshold-based reorder rules | Receive, issue, adjust and transfer by product selection or exact keyboard scanner code; guided single-location bulk-entry counts, ledger reconciliation, and live advisory replenishment; no camera scan for stocktakes, returns inside inventory, notifications, or background processing |
 | `imports` | Staged product/opening-stock preview, validation, commit, tenant export | CSV/XLSX with a fixed header/synonym map, not configurable column mapping; max 5 MB/500 rows |
-| `commerce` | Tenant-scoped customer/supplier records, quotes, sales orders, purchase orders, reservations, goods receipts, inspected customer returns, and a live operations report | Customer and supplier soft-archive CRUD; forms support up to five distinct sales/purchase lines; purchase-order prices, invoices, payments, tax, currency, supplier returns, and refunds are absent; order values are not invoiced revenue |
+| `commerce` | Tenant-scoped customer/supplier records, quotes, sales orders, purchase orders, reservations, goods receipts, inspected customer returns, and a live operations report | Customer and supplier soft-archive CRUD; sales/PO lines snapshot descriptions; forms support up to five distinct sales/purchase lines; purchase-order prices, invoices, payments, tax, currency, supplier returns, and refunds are absent; order values are not invoiced revenue |
 
-An initial live operations report exists inside commerce; accounting-grade reporting, subscriptions, integrations, returns, and operational/hosting modules are not yet present. Sales and purchasing are at an early functional-slice stage, not production-ready.
+An initial live operations report exists inside commerce; accounting-grade reporting, subscriptions, integrations, supplier returns, and operational/hosting modules are not yet present. Customer returns are implemented as a physical inspection/restock workflow. Sales and purchasing are at an early functional-slice stage, not production-ready.
 
 ## Data model
 
@@ -82,7 +82,7 @@ erDiagram
 | `GET /commerce/reports/` | Review current stock by location, recent movements, quote counts, sales order values by current status and approved inbound quantities | Any active member; organization-scoped; date windows limited to 7, 30 or 90 days; no accounting, tax, cost, or currency claims |
 | `/commerce/returns/`, `/commerce/returns/new/`, `/commerce/returns/<id>/` | Record physical returns against dispatched order lines; manager inspects and selects the resellable quantity to put back into stock | Active stock operators may record; owner/admin/manager may approve or reject; tenant-scoped; pending goods never affect available stock; restock uses an idempotent ledger receive; refunds/credit notes are not implemented |
 | `/commerce/orders/` | Create/order history/detail, dispatch and cancel | Read active members; create/cancel owner/admin/manager; staff may dispatch; inventory ledger records dispatch |
-| `/commerce/purchases/` | Create draft PO, approve and receive lines | Read active members; create/approve owner/admin/manager; staff may receive only approved PO lines; receipt records inventory receipt |
+| `/commerce/purchases/` | Create draft PO, approve and receive lines | Read active members; create/approve owner/admin/manager; staff may receive only approved PO lines; assisted suggestions use signed tenant-bound snapshots and revalidate under shared stock locks before approval |
 
 Forms are the UI contract; no stable external API contract has been published.
 
@@ -91,7 +91,7 @@ Forms are the UI contract; no stable external API contract has been published.
 - A manager configures a nonnegative reorder point and a strictly higher target for one active product at one active location; only one rule is allowed for that organization/product/location.
 - The current suggestion is calculated on demand: **inventory position = on hand − open reservations + unreceived quantity on approved purchase orders**. Draft POs are excluded because they are not approved commitments. Missing balances count as zero.
 - When inventory position is at or below the reorder point, suggested quantity is target minus inventory position. The page is a deterministic rule calculation, not a forecast, scheduled alert, purchase commitment, or automatic order.
-- A suggestion can prefill a normal draft PO form. The employee still chooses the supplier, reviews/changes quantities, creates the draft and explicitly approves it. No supplier message is sent. Because suggestions can become stale after the page loads, quantities must be reviewed before approval; automatic stale-suggestion enforcement is future work.
+- A one-hour signed suggestion can prefill a draft PO; the employee chooses the supplier and explicitly approves it. Assisted product/quantity must match the snapshot at creation. Every PO approval locks product/location balances, and assisted lines are recalculated against current stock, reservations and approved inbound before approval. All approvals share those locks so simultaneous assisted POs cannot both commit one stale suggestion. Changed suggestions require a fresh draft; manual POs remain available. No supplier message is sent.
 - Rule, product, location, balance, reservation and inbound lookups are scoped to the active organization; rule creation/edit is limited to owner/admin/manager.
 
 ## Transaction and idempotency rules
@@ -107,7 +107,7 @@ Forms are the UI contract; no stable external API contract has been published.
 
 1. Add user invitations, membership/role administration, account recovery, and rate limiting before multi-user pilots.
 2. Add supplier/customer records with explicit tenant constraints and immutable document snapshots before sales/purchasing work.
-3. Extend commerce to return flows and durable immutable price/currency/tax snapshots; maintain the invariant available stock = on-hand less open reservations.
+3. Extend commerce to durable immutable price/currency/tax snapshots; maintain the invariant available stock = on-hand less open reservations.
 4. Revalidate advisory replenishment suggestions at PO approval before generated/assisted draft workflows can be considered fully automated.
 5. Add barcode scanning and bulk count entry to reduce stocktake administration after an approved workflow/UI design is available.
 5. Revisit PostgreSQL row-level security only with a tested connection-pool and transaction-scoped tenant context; current application query scoping remains the primary control.

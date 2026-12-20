@@ -103,6 +103,7 @@ class QuoteConvertForm(forms.Form):
         self.fields["location"].queryset=StockLocation.objects.filter(organization=organization,is_active=True)
 
 class PurchaseOrderForm(forms.Form):
+    suggestion_token=forms.CharField(max_length=1000,required=False,widget=forms.HiddenInput)
     supplier=forms.ModelChoiceField(queryset=Party.objects.none())
     location=forms.ModelChoiceField(queryset=StockLocation.objects.none())
     product=forms.ModelChoiceField(queryset=Product.objects.none())
@@ -112,6 +113,7 @@ class PurchaseOrderForm(forms.Form):
         locals()[f"quantity_{_n}"]=forms.CharField(max_length=24,required=False,label=f"Quantity {_n}")
     def __init__(self,*args,organization,**kwargs):
         super().__init__(*args,**kwargs)
+        self.organization=organization
         self.fields["supplier"].queryset=Party.objects.filter(organization=organization,kind=Party.Kind.SUPPLIER,is_archived=False)
         self.fields["location"].queryset=StockLocation.objects.filter(organization=organization,is_active=True)
         self.fields["product"].queryset=Product.objects.filter(organization=organization,is_archived=False)
@@ -128,6 +130,17 @@ class PurchaseOrderForm(forms.Form):
             except forms.ValidationError as exc: self.add_error("quantity"+suffix,str(exc)); continue
             lines.append((product.pk,quantity))
         if len({line[0] for line in lines})!=len(lines): self.add_error(None,"Each product can appear only once per purchase order.")
+        if cleaned.get("suggestion_token"):
+            from .services import CommerceError, load_reorder_suggestion
+            try:
+                snapshot=load_reorder_suggestion(cleaned["suggestion_token"],self.organization)
+            except CommerceError as exc:
+                self.add_error(None,str(exc))
+            else:
+                if cleaned.get("location") and cleaned["location"].pk!=snapshot["location"]:
+                    self.add_error("location","The assisted reorder suggestion is for another location.")
+                if not any(product_id==snapshot["product"] and quantity==snapshot["quantity"] for product_id,quantity in lines):
+                    self.add_error(None,"Keep the suggested product and quantity, or start a regular purchase order without this suggestion.")
         if lines: cleaned["lines"]=lines
         elif not self.errors: self.add_error(None,"Add at least one product line.")
         return cleaned
