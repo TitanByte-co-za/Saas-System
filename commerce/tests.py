@@ -290,6 +290,73 @@ class CommerceWorkflowTests(TestCase):
         self.client.force_login(foreign_user)
         self.assertEqual(self.client.get(url).status_code,404)
 
+    def test_delivery_notes_capture_exact_dispatch_lines_are_idempotent_and_tenant_scoped(self):
+        from .models import DispatchLine, DispatchRequest
+        from django.urls import reverse
+        second=create_product(organization=self.org,actor=self.user,category=self.product.category,
+            name="Second dispatched product",existing_code="DISPATCH-2")
+        apply_stock_transaction(organization=self.org,actor=self.user,product_id=second.pk,kind="receive",
+            changes=[(self.location,Decimal("6"))],reason="Opening",idempotency_key=uuid.uuid4())
+        order=create_order(organization=self.org,actor=self.user,customer=self.customer,location=self.location,
+            lines=[(self.product.pk,"5","2.50"),(second.pk,"4","3.00")])
+        first_line=order.lines.get(product=self.product)
+        second_line=order.lines.get(product=second)
+        self.product.name="Renamed after order"
+        self.product.save(update_fields=("name","updated_at"))
+        before_empty=(StockMovement.objects.count(),StockBalance.objects.get(product=self.product,location=self.location).on_hand)
+        with self.assertRaises(CommerceError):
+            dispatch_order(organization=self.org,actor=self.user,order=order,idempotency_key=uuid.uuid4(),quantities={})
+        self.assertFalse(DispatchRequest.objects.filter(organization=self.org,sales_order=order).exists())
+        self.assertEqual(order.stock_reservations.get(product=self.product).quantity_fulfilled,Decimal("0.000"))
+        self.assertEqual((StockMovement.objects.count(),StockBalance.objects.get(product=self.product,location=self.location).on_hand),before_empty)
+        key=uuid.uuid4()
+        dispatch_order(organization=self.org,actor=self.user,order=order,idempotency_key=key,
+            quantities={first_line.pk:"2",second_line.pk:"3"})
+        dispatch=DispatchRequest.objects.get(organization=self.org,idempotency_key=key)
+        self.assertEqual(dispatch.sales_order_id,order.pk)
+        self.assertEqual(dispatch.customer_name_snapshot,self.customer.name)
+        self.assertEqual(list(dispatch.lines.order_by("pk").values_list("sales_order_line_id","quantity")),
+            [(first_line.pk,Decimal("2.000")),(second_line.pk,Decimal("3.000"))])
+        self.assertEqual(dispatch.lines.get(sales_order_line=first_line).description_snapshot,"Filter")
+        self.assertEqual(dispatch.lines.get(sales_order_line=first_line).product_code_snapshot,self.product.primary_code)
+
+        # A retry of the identical dispatch key returns its existing durable document.
+        self.assertEqual(dispatch_order(organization=self.org,actor=self.user,order=order,idempotency_key=key,
+            quantities={first_line.pk:"2",second_line.pk:"3"}),[])
+        self.assertEqual(DispatchRequest.objects.filter(organization=self.org,sales_order=order).count(),1)
+        self.assertEqual(dispatch.lines.count(),2)
+
+        self.client.force_login(self.user)
+        url=reverse("order_delivery_note",args=(order.pk,dispatch.pk))
+        before=(StockMovement.objects.count(),list(StockBalance.objects.filter(organization=self.org).order_by("pk").values_list("pk","on_hand")),
+            list(order.stock_reservations.order_by("pk").values_list("pk","quantity_fulfilled","quantity_released")))
+        note=self.client.get(url)
+        self.assertEqual(note.status_code,200)
+        self.assertIn("no-store",note["Cache-Control"])
+        self.assertContains(note,"DELIVERY NOTE")
+        self.assertContains(note,"Filter")
+        self.assertContains(note,"DISPATCH-2")
+        self.assertContains(note,"2.000")
+        self.assertContains(note,"3.000")
+        self.assertNotContains(note,"Renamed after order")
+        self.assertNotContains(note,"2.50")
+        after=(StockMovement.objects.count(),list(StockBalance.objects.filter(organization=self.org).order_by("pk").values_list("pk","on_hand")),
+            list(order.stock_reservations.order_by("pk").values_list("pk","quantity_fulfilled","quantity_released")))
+        self.assertEqual(after,before)
+        self.assertContains(self.client.get(reverse("order_detail",args=(order.pk,))),f"Dispatch #{dispatch.pk}")
+
+        second_key=uuid.uuid4()
+        dispatch_order(organization=self.org,actor=self.user,order=order,idempotency_key=second_key,quantities={first_line.pk:"1"})
+        second_dispatch=DispatchRequest.objects.get(organization=self.org,idempotency_key=second_key)
+        self.assertNotEqual(second_dispatch.pk,dispatch.pk)
+        self.assertEqual(second_dispatch.lines.get().quantity,Decimal("1.000"))
+
+        foreign=Organization.objects.create(name="Foreign delivery-note workspace")
+        foreign_user=User.objects.create_user(username="foreign-delivery-note",password="test-pass-12345")
+        Membership.objects.create(user=foreign_user,organization=foreign,role=Membership.Role.OWNER)
+        self.client.force_login(foreign_user)
+        self.assertEqual(self.client.get(url).status_code,404)
+
     def test_final_dispatch_replay_and_adjustment_reservation_guard(self):
         order=self.order(); line=order.lines.get(); key=uuid.uuid4()
         dispatch_order(organization=self.org,actor=self.user,order=order,idempotency_key=key,quantities={line.pk:"5"})
@@ -826,6 +893,7 @@ class CommerceWorkflowTests(TestCase):
         self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,Decimal("12.000"))
 
     def test_bulk_dispatch_form_rejects_overage_then_posts_selected_lines(self):
+        from .models import DispatchRequest
         second=create_product(organization=self.org,actor=self.user,category=self.product.category,name="Second filter")
         apply_stock_transaction(organization=self.org,actor=self.user,product_id=second.pk,kind="receive",changes=[(self.location,Decimal("5"))],reason="Opening",idempotency_key=uuid.uuid4())
         order=create_order(organization=self.org,actor=self.user,customer=self.customer,location=self.location,lines=[(self.product.pk,"4","2.50"),(second.pk,"3","1.00")])
@@ -838,6 +906,9 @@ class CommerceWorkflowTests(TestCase):
         self.assertEqual(StockReservation.objects.get(sales_order=order,product=self.product).quantity_fulfilled,Decimal("0.000"))
         response=self.client.post(url,{"idempotency_key":str(uuid.uuid4()),f"quantity_{lines[self.product.pk].pk}":"2",f"quantity_{lines[second.pk].pk}":"1"})
         self.assertEqual(response.status_code,302)
+        dispatch=DispatchRequest.objects.get(organization=self.org,sales_order=order)
+        self.assertRedirects(response,reverse("order_delivery_note",args=(order.pk,dispatch.pk)))
+        self.assertEqual(dispatch.lines.count(),2)
         self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,Decimal("8.000"))
         self.assertEqual(StockBalance.objects.get(product=second,location=self.location).on_hand,Decimal("4.000"))
 
@@ -1041,6 +1112,28 @@ class CommerceConcurrencyTests(TransactionTestCase):
             outcomes=list(pool.map(add,range(2)))
         self.assertEqual(outcomes.count(True),1)
         self.assertEqual(SupplierProductCode.objects.filter(organization=self.org,supplier=supplier,code="SUPPLIER-SHARED").count(),1)
+    @skipUnlessDBFeature("has_select_for_update")
+    def test_concurrent_dispatch_key_reuse_for_different_orders_is_rejected_cleanly(self):
+        from .models import DispatchLine, DispatchRequest
+        first=create_order(organization=self.org,actor=self.user,customer=self.customer,location=self.location,lines=[(self.product.pk,"1","1.00")])
+        second=create_order(organization=self.org,actor=self.user,customer=self.customer,location=self.location,lines=[(self.product.pk,"1","1.00")])
+        key=uuid.uuid4()
+        barrier=Barrier(2)
+        def dispatch(order):
+            try:
+                barrier.wait(timeout=10)
+                dispatch_order(organization=self.org,actor=self.user,order=order,idempotency_key=key,quantities={order.lines.get().pk:"1"})
+                return True
+            except CommerceError:
+                return False
+            finally:
+                connections.close_all()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes=list(pool.map(dispatch,(first,second)))
+        self.assertEqual(outcomes.count(True),1)
+        self.assertEqual(DispatchRequest.objects.filter(organization=self.org,idempotency_key=key).count(),1)
+        self.assertEqual(sum(DispatchLine.objects.filter(dispatch_request__organization=self.org,
+            dispatch_request__idempotency_key=key).values_list("quantity",flat=True)),Decimal("1.000"))
     def test_concurrent_orders_cannot_reserve_more_than_stock(self):
         barrier=Barrier(2)
         def reserve(_):

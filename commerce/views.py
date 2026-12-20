@@ -4,7 +4,7 @@ from django.contrib import messages
 from django.core.paginator import Paginator
 from django.db import IntegrityError
 from django.http import Http404, HttpResponse, StreamingHttpResponse
-from django.db.models import Q
+from django.db.models import Q, Count
 from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_GET, require_http_methods, require_POST
@@ -13,7 +13,7 @@ from catalog.models import ProductCode
 from inventory.models import StockReservation
 from inventory.services import StockError
 from .forms import PartyForm, PartyImportUploadForm, SalesOrderForm, DispatchForm, BulkLineQuantityForm, QuoteForm, QuoteConvertForm, PurchaseOrderForm, ReceiveForm
-from .models import Party, Quote, SalesOrder, SalesOrderLine, PurchaseOrder, PurchaseOrderLine
+from .models import Party, Quote, SalesOrder, SalesOrderLine, DispatchRequest, PurchaseOrder, PurchaseOrderLine
 from .services import CommerceError, create_order, cancel_order, dispatch_order, create_quote, accept_quote, mark_quote_sent, convert_quote_to_order, create_purchase_order, approve_purchase_order, receive_purchase_order
 
 class _CsvEcho:
@@ -232,7 +232,22 @@ def order_detail(request,order_id):
     order=get_object_or_404(SalesOrder.objects.filter(organization=org).select_related("customer","location"),pk=order_id)
     lines=order.lines.select_related("product").prefetch_related("product__codes").all()
     reservations=StockReservation.objects.filter(sales_order=order).select_related("product")
-    return render(request,"commerce/order_detail.html",{"order":order,"lines":lines,"reservations":reservations})
+    dispatches=DispatchRequest.objects.filter(organization=org,sales_order=order).annotate(line_count=Count("lines")).order_by("-created_at")
+    return render(request,"commerce/order_detail.html",{"order":order,"lines":lines,"reservations":reservations,"dispatches":dispatches})
+
+@membership_required()
+@never_cache
+@require_GET
+def order_delivery_note(request,order_id,dispatch_id):
+    org=request.membership.organization
+    order=get_object_or_404(SalesOrder.objects.filter(organization=org).select_related("customer","location"),pk=order_id)
+    dispatch=get_object_or_404(DispatchRequest.objects.filter(organization=org,sales_order=order),pk=dispatch_id)
+    if not dispatch.lines.exists():
+        raise Http404
+    lines=dispatch.lines.select_related("sales_order_line__product").all()
+    response=render(request,"commerce/order_delivery_note.html",{"order":order,"dispatch":dispatch,"lines":lines})
+    response["Cache-Control"]="private, no-store"
+    return response
 
 @membership_required()
 @never_cache
@@ -270,7 +285,12 @@ def order_dispatch(request,order_id,line_id):
         d=form.cleaned_data
         try: dispatch_order(organization=org,actor=request.user,order=order,idempotency_key=d["idempotency_key"],quantities={line.pk:d["quantity"]})
         except (CommerceError,StockError) as exc: form.add_error(None,str(exc))
-        else: messages.success(request,"Dispatch recorded in stock history."); return redirect("order_detail",order_id=order.pk)
+        else:
+            dispatch=DispatchRequest.objects.filter(organization=org,idempotency_key=d["idempotency_key"],sales_order=order).first()
+            if dispatch and dispatch.lines.exists():
+                return redirect("order_delivery_note",order_id=order.pk,dispatch_id=dispatch.pk)
+            messages.success(request,"Dispatch recorded in stock history.")
+            return redirect("order_detail",order_id=order.pk)
     return render(request,"commerce/dispatch_form.html",{"form":form,"order":order,"line":line,"reservation":reservation})
 
 @membership_required(STOCK_ROLES)
@@ -320,6 +340,9 @@ def order_dispatch_bulk(request,order_id):
         except (CommerceError,StockError) as exc:
             form.add_error(None,str(exc))
         else:
+            dispatch=DispatchRequest.objects.filter(organization=org,idempotency_key=data["idempotency_key"],sales_order=order).first()
+            if dispatch and dispatch.lines.exists():
+                return redirect("order_delivery_note",order_id=order.pk,dispatch_id=dispatch.pk)
             messages.success(request,"Selected quantities were dispatched together and recorded in stock history.")
             return redirect("order_detail",order_id=order.pk)
     return render(request,"commerce/bulk_dispatch_form.html",{"form":form,"order":order,"action":"dispatch","focus_field_name":focus_field_name})

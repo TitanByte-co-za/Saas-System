@@ -1,6 +1,6 @@
 from decimal import Decimal, InvalidOperation
 import hashlib, json, uuid
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import Sum, F
 from django.core import signing
 from django.utils import timezone
@@ -9,7 +9,7 @@ from accounts.services import STOCK_ROLES
 from catalog.models import Product
 from inventory.models import StockBalance, StockReservation, StockTransaction
 from inventory.services import apply_stock_transaction, InsufficientStock, reorder_recommendations
-from .models import Party, Quote, QuoteLine, SalesOrder, SalesOrderLine, PurchaseOrder, DispatchRequest, PurchaseOrderLine, GoodsReceipt, GoodsReceiptLine, SalesReturn, SalesReturnLine
+from .models import Party, Quote, QuoteLine, SalesOrder, SalesOrderLine, PurchaseOrder, DispatchRequest, DispatchLine, PurchaseOrderLine, GoodsReceipt, GoodsReceiptLine, SalesReturn, SalesReturnLine
 
 class CommerceError(Exception):
     pass
@@ -117,6 +117,8 @@ def cancel_order(*,organization,actor,order):
 def dispatch_order(*,organization,actor,order,idempotency_key,quantities):
     _authorize(organization,actor,roles=STOCK_ROLES)
     order=SalesOrder.objects.select_for_update().get(pk=order.pk,organization=organization)
+    if not quantities:
+        raise CommerceError("Select at least one item to dispatch.")
     payload=sorted((int(k),format(_amount(v,scale=3,maximum=MAX_QUANTITY),"f")) for k,v in quantities.items())
     fingerprint=hashlib.sha256(json.dumps([order.pk,payload],separators=(",",":")).encode()).hexdigest()
     prior=DispatchRequest.objects.filter(organization=organization,idempotency_key=idempotency_key).first()
@@ -124,9 +126,21 @@ def dispatch_order(*,organization,actor,order,idempotency_key,quantities):
         if prior.fingerprint!=fingerprint: raise CommerceError("Dispatch key was already used for a different request.")
         return []
     if order.status != SalesOrder.Status.OPEN: raise CommerceError("Only open orders can be dispatched.")
-    DispatchRequest.objects.create(organization=organization,idempotency_key=idempotency_key,fingerprint=fingerprint)
+    try:
+        with transaction.atomic():
+            dispatch_request=DispatchRequest.objects.create(organization=organization,idempotency_key=idempotency_key,
+                fingerprint=fingerprint,sales_order=order,created_by=actor,
+                customer_name_snapshot=order.customer.name,location_name_snapshot=order.location.name,
+                location_code_snapshot=order.location.code)
+    except IntegrityError as error:
+        prior=DispatchRequest.objects.filter(organization=organization,idempotency_key=idempotency_key).first()
+        if prior is None:
+            raise
+        if prior.fingerprint!=fingerprint:
+            raise CommerceError("Dispatch key was already used for a different request.") from error
+        return []
     completed=[]
-    for line_id,raw_quantity in quantities.items():
+    for line_id,raw_quantity in sorted(quantities.items(),key=lambda item:int(item[0])):
         line=SalesOrderLine.objects.get(pk=line_id,order=order); q=_amount(raw_quantity,scale=3,maximum=MAX_QUANTITY)
         reservation=StockReservation.objects.select_for_update().get(sales_order=order,product=line.product,location=order.location)
         if q<=0 or q>reservation.open_quantity:
@@ -136,6 +150,9 @@ def dispatch_order(*,organization,actor,order,idempotency_key,quantities):
         # compares the resulting balance with other orders' open reservations.
         reservation.quantity_fulfilled+=q; reservation.save(update_fields=["quantity_fulfilled"])
         tx,_=apply_stock_transaction(organization=organization,actor=actor,product_id=line.product_id,kind=StockTransaction.Kind.ISSUE,changes=[(order.location,-q)],reason=f"Sales order {order.pk} dispatch",idempotency_key=stock_key)
+        DispatchLine.objects.create(dispatch_request=dispatch_request,sales_order_line=line,
+            stock_transaction=tx,product_code_snapshot=line.product.primary_code,
+            description_snapshot=line.description or line.product.name,quantity=q)
         completed.append(tx)
     if all(not r.open_quantity for r in StockReservation.objects.filter(sales_order=order)):
         order.status=SalesOrder.Status.COMPLETE; order.save(update_fields=["status"])

@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% load static %}
+{% block title %}Delivery note · Order #{{ order.pk }} · TitanByte{% endblock %}
+{% block extra_head %}<link rel="stylesheet" href="{% static 'purchase_order_print.css' %}">{% endblock %}
+{% block content %}
+<article class="purchase-document">
+  <header class="document-header">
+    <div><p class="eyebrow">DELIVERY NOTE</p><h1>Dispatch #{{ dispatch.pk }}</h1><p>Sales order #{{ order.pk }}</p></div>
+    <div class="document-actions"><button class="button" type="button" onclick="window.print()">Print / save as PDF</button><a class="button secondary" href="{% url 'order_detail' order.pk %}">Back to order</a></div>
+  </header>
+  <section class="document-meta" aria-label="Dispatch details">
+    <div><strong>Customer</strong><br>{{ dispatch.customer_name_snapshot|default:order.customer.name }}</div>
+    <div><strong>Dispatched from</strong><br>{{ dispatch.location_name_snapshot|default:order.location.name }}{% if dispatch.location_code_snapshot %} ({{ dispatch.location_code_snapshot }}){% endif %}</div>
+    <div><strong>Dispatch recorded</strong><br>{{ dispatch.created_at|date:"j F Y, H:i" }}</div>
+    <div><strong>Sales order</strong><br>Order #{{ order.pk }}</div>
+  </section>
+  <h2>Items dispatched</h2>
+  <div class="table-wrap"><table><thead><tr><th>Stock code</th><th>Product / saved order description</th><th>Quantity dispatched</th></tr></thead><tbody>
+    {% for line in lines %}<tr><td>{{ line.product_code_snapshot }}</td><td>{{ line.description_snapshot }}</td><td><strong>{{ line.quantity }}</strong></td></tr>{% empty %}<tr><td colspan="3">No dispatch lines were recorded.</td></tr>{% endfor %}
+  </tbody></table></div>
+  <p class="document-note"><strong>Delivery note for recorded stock dispatch.</strong> This document lists the quantities recorded as dispatched from the sales order. It is not an invoice and contains no price, tax or payment information.</p>
+  <p>This document does not send a message or change the recorded dispatch.</p>
+</article>
+{% endblock %}

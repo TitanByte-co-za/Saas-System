@@ -1,5 +1,6 @@
 from django.conf import settings
 from django.db import models
+from django.db.models import Q
 from django.db.models.functions import Lower
 from django.utils import timezone
 from accounts.models import Organization
@@ -151,9 +152,29 @@ class DispatchRequest(models.Model):
     organization=models.ForeignKey(Organization,on_delete=models.CASCADE,related_name="dispatch_requests")
     idempotency_key=models.UUIDField()
     fingerprint=models.CharField(max_length=64)
+    sales_order=models.ForeignKey(SalesOrder,on_delete=models.PROTECT,null=True,blank=True,related_name="dispatch_requests")
+    created_by=models.ForeignKey(settings.AUTH_USER_MODEL,on_delete=models.PROTECT,null=True,blank=True,related_name="dispatch_requests")
+    customer_name_snapshot=models.CharField(max_length=180,blank=True,default="")
+    location_name_snapshot=models.CharField(max_length=180,blank=True,default="")
+    location_code_snapshot=models.CharField(max_length=24,blank=True,default="")
     created_at=models.DateTimeField(auto_now_add=True)
     class Meta:
         constraints=[models.UniqueConstraint(fields=("organization","idempotency_key"),name="unique_dispatch_request_per_org")]
+
+class DispatchLine(models.Model):
+    """The exact item quantity recorded by one successful dispatch request."""
+    dispatch_request=models.ForeignKey(DispatchRequest,on_delete=models.CASCADE,related_name="lines")
+    sales_order_line=models.ForeignKey(SalesOrderLine,on_delete=models.PROTECT,related_name="dispatch_lines")
+    stock_transaction=models.OneToOneField("inventory.StockTransaction",on_delete=models.PROTECT,related_name="dispatch_line")
+    product_code_snapshot=models.CharField(max_length=64)
+    description_snapshot=models.CharField(max_length=240)
+    quantity=models.DecimalField(max_digits=18,decimal_places=3)
+    class Meta:
+        ordering=("pk",)
+        constraints=[
+            models.UniqueConstraint(fields=("dispatch_request","sales_order_line"),name="unique_dispatch_line_per_order_line"),
+            models.CheckConstraint(condition=Q(quantity__gt=0),name="dispatch_line_quantity_positive"),
+        ]
 
 class GoodsReceipt(models.Model):
     organization=models.ForeignKey(Organization,on_delete=models.CASCADE,related_name="goods_receipts")
