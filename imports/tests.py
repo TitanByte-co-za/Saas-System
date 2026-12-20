@@ -12,7 +12,7 @@ from catalog.services import create_product
 from inventory.models import StockBalance, StockTransaction
 from inventory.services import apply_stock_transaction
 from .models import ImportBatch
-from .services import ImportValidationError, csv_safe, correct_import_row
+from .services import ImportValidationError, csv_safe, correct_import_row, use_existing_import_product
 
 class ProductImportTests(TestCase):
     def setUp(self):
@@ -46,6 +46,75 @@ class ProductImportTests(TestCase):
         self.client.post(reverse("import_commit", args=(batch.pk,)))
         self.assertEqual(Product.objects.filter(organization=self.organization).count(), 1)
         self.assertEqual(StockTransaction.objects.filter(organization=self.organization).count(), 1)
+
+    def test_explicit_existing_code_resolution_adds_multi_location_stock_without_changing_product(self):
+        category = Category.objects.get(organization=self.organization, name="Filters")
+        existing = create_product(organization=self.organization, actor=self.user, category=category,
+            name="Current catalogue name", existing_code="EXIST1", alternate_codes=["OLD-REF"])
+        branch = StockLocation.objects.create(organization=self.organization, name="Branch", code="BRANCH")
+        self.upload_csv("product_name,category,stock_code,location_code,quantity\nImported name,Filters,EXIST1,MAIN,2\nImported name,Filters,EXIST1,BRANCH,3\n")
+        batch = ImportBatch.objects.get(organization=self.organization)
+        rows = list(batch.rows.order_by("row_number"))
+        self.assertTrue(rows[0].errors)
+        self.assertEqual(rows[0].data["matched_product"]["id"], existing.pk)
+        response = self.client.post(reverse("import_use_existing", args=(batch.pk, rows[0].pk)))
+        self.assertEqual(response.status_code, 302)
+        for row in rows:
+            row.refresh_from_db()
+            self.assertEqual(row.errors, [])
+            self.assertEqual(row.data["resolution"], "existing_opening_stock")
+        self.client.post(reverse("import_commit", args=(batch.pk,)))
+        existing.refresh_from_db()
+        self.assertEqual(existing.name, "Current catalogue name")
+        self.assertEqual(set(existing.codes.values_list("code", flat=True)), {"EXIST1", "OLD-REF"})
+        balances = {item.location.code: item.on_hand for item in StockBalance.objects.filter(product=existing).select_related("location")}
+        self.assertEqual(balances, {"MAIN": Decimal("2.000"), "BRANCH": Decimal("3.000")})
+        self.assertEqual(Product.objects.filter(organization=self.organization).count(), 1)
+        self.assertEqual(StockTransaction.objects.filter(organization=self.organization).count(), 2)
+
+    def test_existing_code_resolution_rejects_archived_or_changed_match_atomically(self):
+        category = Category.objects.get(organization=self.organization, name="Filters")
+        existing = create_product(organization=self.organization, actor=self.user, category=category, name="Existing", existing_code="EXIST2")
+        self.upload_csv("product_name,category,stock_code,location_code,quantity\nImported,Filters,EXIST2,MAIN,4\n")
+        batch = ImportBatch.objects.get(organization=self.organization)
+        row = batch.rows.get()
+        existing.is_archived = True
+        existing.save(update_fields=("is_archived",))
+        self.client.post(reverse("import_use_existing", args=(batch.pk, row.pk)))
+        self.assertEqual(batch.rows.get().data["resolution"], "create")
+        existing.is_archived = False
+        existing.save(update_fields=("is_archived",))
+        self.client.post(reverse("import_use_existing", args=(batch.pk, row.pk)))
+        code = existing.codes.get(is_primary=True)
+        code.code = "REPLACED2"
+        code.save(update_fields=("code",))
+        response = self.client.post(reverse("import_commit", args=(batch.pk,)))
+        self.assertEqual(response.status_code, 302)
+        batch.refresh_from_db()
+        self.assertEqual(batch.status, ImportBatch.Status.PREVIEW)
+        self.assertFalse(StockBalance.objects.filter(product=existing).exists())
+
+    def test_existing_alternate_code_match_and_tenant_role_guards(self):
+        category = Category.objects.get(organization=self.organization, name="Filters")
+        existing = create_product(organization=self.organization, actor=self.user, category=category,
+            name="Existing supplier item", existing_code="CANON1", alternate_codes=["SUPPLIER1"])
+        self.upload_csv("product_name,category,stock_code,location_code,quantity\nImported,Filters,SUPPLIER1,MAIN,2\n")
+        batch = ImportBatch.objects.get(organization=self.organization)
+        row = batch.rows.get()
+        self.assertEqual(row.data["matched_product"]["id"], existing.pk)
+        Membership.objects.filter(organization=self.organization, user=self.user).update(role=Membership.Role.READ_ONLY)
+        with self.assertRaisesMessage(ImportValidationError, "active catalog manager"):
+            use_existing_import_product(organization=self.organization, actor=self.user, batch_id=batch.pk, row_id=row.pk)
+        Membership.objects.filter(organization=self.organization, user=self.user).update(role=Membership.Role.OWNER)
+        other = Organization.objects.create(name="Other tenant")
+        other_user = User.objects.create_user(username="other-import-reuse", password="test-pass-12345")
+        Membership.objects.create(user=other_user, organization=other, role=Membership.Role.OWNER)
+        with self.assertRaisesMessage(ImportValidationError, "not found"):
+            use_existing_import_product(organization=other, actor=other_user, batch_id=batch.pk, row_id=row.pk)
+        use_existing_import_product(organization=self.organization, actor=self.user, batch_id=batch.pk, row_id=row.pk)
+        self.client.post(reverse("import_commit", args=(batch.pk,)))
+        self.assertEqual(StockBalance.objects.get(product=existing).on_hand, Decimal("2.000"))
+        self.assertEqual(set(existing.codes.values_list("code", flat=True)), {"CANON1", "SUPPLIER1"})
 
     def test_custom_column_mapping_imports_renamed_headers(self):
         upload=SimpleUploadedFile("custom.csv",b"Item Desc,Product Group,Internal SKU,Warehouse,Qty\nOil Filter,Filters,FILTER-9,MAIN,6\n",content_type="text/csv")

@@ -153,7 +153,9 @@ def _read_records(content, filename, column_mapping=None):
 def _validate_records(organization, records, row_numbers=None):
     categories = {item.name.casefold(): item for item in Category.objects.filter(organization=organization)}
     locations = {item.code.upper(): item for item in StockLocation.objects.filter(organization=organization, is_active=True)}
-    existing_codes = set(ProductCode.objects.filter(organization=organization).values_list("code", flat=True))
+    existing_code_rows = list(ProductCode.objects.filter(organization=organization).select_related("product", "product__category"))
+    existing_codes = {item.code for item in existing_code_rows}
+    existing_by_code = {item.code: item.product for item in existing_code_rows}
     seen_codes = {}
     product_groups = {}
     staged = []
@@ -262,6 +264,7 @@ def _validate_records(organization, records, row_numbers=None):
         if location_identity in group["locations"]:
             errors.append("The same product and location appear more than once in this file.")
         group["locations"].add(location_identity)
+        matched_product = existing_by_code.get(code) if code else None
         staged.append({"row_number": row_number, "data": {
             "product_name": name, "category_name": category.name if category else category_name,
             "category_id": category.pk if category else None,
@@ -269,6 +272,10 @@ def _validate_records(organization, records, row_numbers=None):
             "location_code": location.code if location else location_code,
             "location_id": location.pk if location else None, "unit": (data.get("unit", "each") or "each")[:24],
             "description": description, "is_archived": is_archived, "group_key": group_key,
+            "matched_product": ({"id": matched_product.pk, "name": matched_product.name,
+                "primary_code": matched_product.primary_code, "category": matched_product.category.name,
+                "is_archived": matched_product.is_archived} if matched_product else None),
+            "resolution": "create",
             # Keep original canonical text so a correction to one field cannot
             # accidentally erase another field's overlength validation error.
             "raw_values": {key: data.get(key, "") for key in (
@@ -292,6 +299,43 @@ def preview_import(*, organization, actor, uploaded_file, column_mapping=None):
     batch = ImportBatch.objects.create(organization=organization, created_by=actor, original_filename=filename, file_sha256=file_hash, row_count=len(rows))
     ImportRow.objects.bulk_create([ImportRow(batch=batch, row_number=row["row_number"], data=row["data"], errors=row["errors"]) for row in rows])
     return batch
+
+@transaction.atomic
+def use_existing_import_product(*, organization, actor, batch_id, row_id):
+    """Explicitly direct an exact existing-code group to receive opening stock only."""
+    roles = (Membership.Role.OWNER, Membership.Role.ADMIN, Membership.Role.MANAGER)
+    if not Membership.objects.filter(organization=organization, user=actor, is_active=True, role__in=roles).exists():
+        raise ImportValidationError("An active catalog manager membership is required.")
+    batch = ImportBatch.objects.select_for_update().filter(organization=organization, pk=batch_id, status=ImportBatch.Status.PREVIEW).first()
+    if batch is None:
+        raise ImportValidationError("An editable import preview was not found.")
+    rows = list(batch.rows.select_for_update().order_by("row_number"))
+    target = next((row for row in rows if row.pk == row_id), None)
+    if target is None:
+        raise ImportValidationError("Import row was not found.")
+    code = target.data.get("stock_code", "")
+    code_row = ProductCode.objects.select_for_update(of=("self",)).select_related("product", "product__category").filter(
+        organization=organization, code=code, product__organization=organization,
+    ).first()
+    if code_row is None:
+        raise ImportValidationError("This stock code no longer matches an existing product. Upload a fresh preview.")
+    product = code_row.product
+    if product.is_archived:
+        raise ImportValidationError("Archived products cannot receive opening stock from an import.")
+    group_rows = [row for row in rows if row.data.get("group_key") == target.data.get("group_key")]
+    if not group_rows:
+        raise ImportValidationError("No matching import rows were found.")
+    collision = f"Stock code {code} is already used; review it instead of merging products."
+    for row in group_rows:
+        if row.data.get("stock_code") != code or not any(error == collision for error in row.errors):
+            raise ImportValidationError("This row group is not an exact existing-code conflict. Correct it or upload a fresh preview.")
+    for row in group_rows:
+        row.data["resolution"] = "existing_opening_stock"
+        row.data["matched_product"] = {"id": product.pk, "name": product.name,
+            "primary_code": product.primary_code, "category": product.category.name, "is_archived": False}
+        row.errors = [error for error in row.errors if error != collision]
+    ImportRow.objects.bulk_update(group_rows, ("data", "errors"))
+    return target
 
 @transaction.atomic
 def commit_import(*, organization, actor, batch_id):
@@ -319,14 +363,25 @@ def commit_import(*, organization, actor, batch_id):
         groups.setdefault(row.data["group_key"], []).append(row)
     for group_rows in groups.values():
         data = group_rows[0].data
-        category = categories.get(data.get("category_id"))
-        if category is None:
-            raise ImportValidationError("A category changed after preview. Upload the file again for a fresh preview.")
-        try:
-            product = create_product(organization=organization, actor=actor, category=category, name=data["product_name"], existing_code=data["stock_code"], alternate_codes=data["alternate_codes"], unit=data["unit"], description=data["description"])
-        except (CodeConflict, IntegrityError, ValueError) as error:
-            # The outer transaction rolls back every earlier row and the batch status.
-            raise ImportValidationError("A product code changed after preview. Upload the file again to review the conflict.") from error
+        if data.get("resolution") == "existing_opening_stock":
+            product_id = data.get("matched_product", {}).get("id")
+            from catalog.models import Product
+            product = Product.objects.filter(organization=organization, pk=product_id, is_archived=False).first()
+            # Lock only the code row. A balance write locks stock first and then
+            # needs a Product FK key-share while writing its ledger movement.
+            # Locking Product here before the balance would invert that order.
+            code_row = ProductCode.objects.select_for_update(of=("self",)).filter(organization=organization, product_id=product_id, code=data["stock_code"]).first()
+            if product is None or code_row is None:
+                raise ImportValidationError("The matched product or stock code changed after review. Refresh the import preview.")
+        else:
+            category = categories.get(data.get("category_id"))
+            if category is None:
+                raise ImportValidationError("A category changed after preview. Upload the file again for a fresh preview.")
+            try:
+                product = create_product(organization=organization, actor=actor, category=category, name=data["product_name"], existing_code=data["stock_code"], alternate_codes=data["alternate_codes"], unit=data["unit"], description=data["description"])
+            except (CodeConflict, IntegrityError, ValueError) as error:
+                # The outer transaction rolls back every earlier row and the batch status.
+                raise ImportValidationError("A product code changed after preview. Upload the file again to review the conflict.") from error
         for row in group_rows:
             quantity = Decimal(row.data["quantity"])
             location = locations.get(row.data.get("location_id")) if row.data.get("location_id") else None
@@ -334,7 +389,7 @@ def commit_import(*, organization, actor, batch_id):
                 raise ImportValidationError("A stock location changed after preview. Upload the file again for a fresh preview.")
             if quantity > 0:
                 apply_stock_transaction(organization=organization, actor=actor, product_id=product.pk, kind=StockTransaction.Kind.RECEIVE, changes=[(location, quantity)], reason=f"Opening stock import: {batch.original_filename}"[:240], idempotency_key=uuid.uuid5(batch.pk, str(row.row_number)))
-        if data["is_archived"]:
+        if data["is_archived"] and data.get("resolution") != "existing_opening_stock":
             product.is_archived = True
             product.save(update_fields=("is_archived", "updated_at"))
     batch.status = ImportBatch.Status.COMPLETED

@@ -8,7 +8,7 @@ from accounts.services import WRITE_ROLES, membership_required
 from catalog.models import Product
 from .forms import ImportRowCorrectionForm, ImportUploadForm
 from .models import ImportBatch, ImportRow
-from .services import ImportValidationError, commit_import, correct_import_row, csv_safe, preview_import
+from .services import ImportValidationError, commit_import, correct_import_row, csv_safe, preview_import, use_existing_import_product
 
 @membership_required(WRITE_ROLES)
 @require_http_methods(["GET", "POST"])
@@ -73,6 +73,17 @@ def import_row_edit(request, batch_id, row_id):
             messages.success(request, "Row saved. Every row in the preview was checked again.")
             return redirect("import_detail", batch_id=batch.pk)
     return render(request, "imports/row_edit.html", {"batch": batch, "row": row, "form": form})
+
+@membership_required(WRITE_ROLES)
+@require_POST
+def import_use_existing(request, batch_id, row_id):
+    try:
+        use_existing_import_product(organization=request.membership.organization, actor=request.user, batch_id=batch_id, row_id=row_id)
+    except ImportValidationError as error:
+        messages.error(request, str(error))
+    else:
+        messages.success(request, "Rows linked to that exact code will add opening stock only. Product details and codes will not be changed.")
+    return redirect("import_detail", batch_id=batch_id)
 
 @membership_required(WRITE_ROLES)
 @require_POST
