@@ -1,1 +1,22 @@
-{% extends "base.html" %}{% load static %}{% block title %}Record stock · StockSystem{% endblock %}{% block content %}<div class="page-heading"><div><p class="eyebrow">STOCK CONTROL</p><h1>Record a stock transaction</h1><p class="muted">Every change records who made it, when, where, and why.</p></div></div><section class="panel narrow"><form method="post">{% csrf_token %}{% if form.non_field_errors %}<div class="form-error" role="alert">{{ form.non_field_errors }}</div>{% endif %}{% for field in form %}{% if field.is_hidden %}{{ field }}{% else %}<label for="{{ field.id_for_label }}">{{ field.label }}</label>{{ field }}{% if field.name == 'scan_code' %}<button class="button secondary" type="button" data-camera-button>Use camera to scan</button><video data-camera-video playsinline muted hidden aria-label="Camera view for barcode scanning"></video><p class="muted" data-camera-status aria-live="polite"></p>{% endif %}{% if field.help_text %}<small>{{ field.help_text }}</small>{% endif %}{% for error in field.errors %}<span class="form-error">{{ error }}</span>{% endfor %}{% endif %}{% endfor %}<button class="button">Record transaction</button></form></section><script src="{% static 'camera_scanner.js' %}" defer></script>{% endblock %}
+{% extends "base.html" %}
+{% load static %}
+{% block title %}Record stock · StockSystem{% endblock %}
+{% block content %}
+<div class="page-heading"><div><p class="eyebrow">STOCK CONTROL</p><h1>Record a stock transaction</h1><p class="muted">Every change records who made it, when, where, and why.</p></div></div>
+<section class="panel narrow"><form method="post">
+  {% csrf_token %}
+  {% if form.non_field_errors %}<div class="form-error" role="alert">{{ form.non_field_errors }}</div>{% endif %}
+  {% for field in form %}
+    {% if field.is_hidden %}{{ field }}{% else %}
+      <label for="{{ field.id_for_label }}">{{ field.label }}</label>{{ field }}
+      {% if field.name == 'scan_code' %}<button class="button secondary" type="button" data-camera-button>Use camera to scan</button><video data-camera-video playsinline muted hidden aria-label="Camera view for barcode scanning"></video><p class="muted" data-camera-status aria-live="polite"></p>{% endif %}
+      {% if field.name == 'product' %}<section class="panel" data-stock-availability data-endpoint="{% url 'transaction_availability' %}" hidden aria-live="polite"><h2>Current stock at selected location</h2><p data-stock-availability-values></p><small>Live estimate only. Stock and reservations are checked again when you record this transaction.</small></section>{% endif %}
+      {% if field.help_text %}<small>{{ field.help_text }}</small>{% endif %}
+      {% for error in field.errors %}<span class="form-error">{{ error }}</span>{% endfor %}
+    {% endif %}
+  {% endfor %}
+  <button class="button">Record transaction</button>
+</form></section>
+<script src="{% static 'camera_scanner.js' %}" defer></script>
+<script src="{% static 'availability_preview.js' %}" defer></script>
+{% endblock %}

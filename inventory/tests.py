@@ -90,6 +90,36 @@ class InventoryTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertTrue(response.context["form"]["idempotency_key"].value())
 
+    def test_transaction_availability_preview_counts_reservations_and_scanned_aliases(self):
+        from commerce.models import Party
+        from commerce.services import create_order
+        from catalog.models import ProductCode
+        self.apply("receive",changes=[(self.location,Decimal("10"))])
+        customer=Party.objects.create(organization=self.organization,kind=Party.Kind.CUSTOMER,name="Preview customer")
+        create_order(organization=self.organization,actor=self.user,customer=customer,location=self.location,
+            lines=[(self.product.pk,"3.5","1.00")])
+        ProductCode.objects.create(organization=self.organization,product=self.product,code="ALT-PREVIEW",source="alternate")
+        self.client.force_login(self.user)
+        response=self.client.get(reverse("transaction_availability"),{"scan_code":"ALT-PREVIEW","location":self.location.pk})
+        self.assertEqual(response.status_code,200)
+        self.assertEqual(response["Cache-Control"],"private, no-store")
+        self.assertEqual(response.json(),{"product":self.product.name,"unit":"each","on_hand":"10.000","reserved":"3.500","available":"6.500"})
+        empty_product=create_product(organization=self.organization,actor=self.user,category=self.product.category,name="No stock")
+        empty=self.client.get(reverse("transaction_availability"),{"product":empty_product.pk,"location":self.location.pk})
+        self.assertEqual(empty.json()["available"],"0.000")
+        other=Organization.objects.create(name="Private availability")
+        other_user=User.objects.create_user(username="private-availability",password="test-pass-12345")
+        Membership.objects.create(user=other_user,organization=other,role=Membership.Role.OWNER)
+        category=Category.objects.create(organization=other,name="Private",code_prefix="PRI")
+        foreign=create_product(organization=other,actor=other_user,category=category,name="Private stock")
+        foreign_response=self.client.get(reverse("transaction_availability"),{"product":foreign.pk,"location":self.location.pk})
+        self.assertEqual(foreign_response.status_code,404)
+        self.assertEqual(foreign_response["Cache-Control"],"private, no-store")
+        self.assertEqual(foreign_response["X-Content-Type-Options"],"nosniff")
+        self.destination.is_active=False
+        self.destination.save(update_fields=("is_active",))
+        self.assertEqual(self.client.get(reverse("transaction_availability"),{"product":self.product.pk,"location":self.destination.pk}).status_code,404)
+
     def test_stock_mutation_requires_csrf(self):
         Membership.objects.filter(user=self.user, organization=self.organization).update(role=Membership.Role.OWNER)
         client = Client(enforce_csrf_checks=True)

@@ -1,12 +1,13 @@
+from decimal import Decimal
 from django.contrib import messages
 from django.core.paginator import Paginator
 from django.db import IntegrityError
 from django.db.models import Max
-from django.http import HttpResponse
+from django.http import HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.http import require_http_methods, require_POST
 from accounts.services import STOCK_ROLES, membership_required
-from catalog.models import ProductCode
+from catalog.models import Product, ProductCode, StockLocation
 from .forms import StockTransactionForm
 from .models import StockBalance, StockMovement, Stocktake, StockTransaction
 from .services import StockError, apply_stock_transaction, stock_availability_queryset
@@ -57,6 +58,41 @@ def transaction_create(request):
             messages.success(request, "Stock transaction recorded." if created else "This stock request was already recorded; no duplicate was created.")
             return redirect("movement_list")
     return render(request, "inventory/transaction_form.html", {"form": form})
+
+@membership_required(STOCK_ROLES)
+@require_http_methods(["GET"])
+def transaction_availability(request):
+    organization=request.membership.organization
+    def unavailable():
+        response=JsonResponse({"error":"Stock information is unavailable for that product, code, or location."},status=404)
+        response["Cache-Control"]="private, no-store"
+        response["X-Content-Type-Options"]="nosniff"
+        return response
+    location_id=request.GET.get("location","")
+    location=StockLocation.objects.filter(organization=organization,is_active=True,pk=location_id).first()
+    if location is None:
+        return unavailable()
+    scan_code="".join(request.GET.get("scan_code","").split()).upper()
+    product_id=request.GET.get("product","")
+    if scan_code:
+        code=ProductCode.objects.filter(organization=organization,code=scan_code,
+            product__organization=organization,product__is_archived=False).first()
+        if code is None:
+            return unavailable()
+        product_id=code.product_id
+    product=Product.objects.filter(organization=organization,is_archived=False,pk=product_id).first()
+    if product is None:
+        return unavailable()
+    balance=stock_availability_queryset(organization).filter(product_id=product.pk,location_id=location.pk).values(
+        "on_hand","reserved","available").first()
+    values=balance or {"on_hand":Decimal("0.000"),"reserved":Decimal("0.000"),"available":Decimal("0.000")}
+    response=JsonResponse({"product":product.name,"unit":product.unit,
+        "on_hand":format(values["on_hand"].quantize(Decimal("0.001")),"f"),
+        "reserved":format(values["reserved"].quantize(Decimal("0.001")),"f"),
+        "available":format(values["available"].quantize(Decimal("0.001")),"f")})
+    response["Cache-Control"]="private, no-store"
+    response["X-Content-Type-Options"]="nosniff"
+    return response
 
 @membership_required()
 def reorder_list(request):

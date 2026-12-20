@@ -4,6 +4,7 @@ from . import views
 urlpatterns = [
     path("", views.movement_list, name="movement_list"),
     path("new/", views.transaction_create, name="transaction_create"),
+    path("availability/", views.transaction_availability, name="transaction_availability"),
     path("reorder/", views.reorder_list, name="reorder_list"),
     path("reorder/alerts/<int:alert_id>/acknowledge/", views.reorder_alert_acknowledge, name="reorder_alert_acknowledge"),
     path("reorder/new/", views.reorder_rule_create, name="reorder_rule_create"),

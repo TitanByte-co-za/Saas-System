@@ -46,6 +46,7 @@
           const code = results.find((result) => result.rawValue)?.rawValue;
           if (code) {
             input.value = code;
+            input.dispatchEvent(new Event("input", { bubbles: true }));
             stop();
             if (input.dataset.cameraScan === "lookup") {
               status.textContent = "Code found. Looking up the product in this stocktake.";
