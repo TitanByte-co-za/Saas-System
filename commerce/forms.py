@@ -104,6 +104,7 @@ class QuoteConvertForm(forms.Form):
 
 class PurchaseOrderForm(forms.Form):
     suggestion_token=forms.CharField(max_length=1000,required=False,widget=forms.HiddenInput)
+    copy_from=forms.IntegerField(required=False,widget=forms.HiddenInput)
     supplier=forms.ModelChoiceField(queryset=Party.objects.none())
     location=forms.ModelChoiceField(queryset=StockLocation.objects.none())
     product=forms.ModelChoiceField(queryset=Product.objects.none())

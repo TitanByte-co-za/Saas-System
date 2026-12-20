@@ -492,6 +492,36 @@ def purchase_order_create(request):
     org=request.membership.organization
     token=(request.POST.get("suggestion_token") if request.method=="POST" else request.GET.get("suggestion")) or ""
     initial={"suggestion_token":token} if token else {}
+    source_id=request.POST.get("copy_from") if request.method=="POST" else request.GET.get("copy_from")
+    copy_source=get_object_or_404(PurchaseOrder.objects.filter(organization=org).select_related("supplier","location"),pk=source_id) if source_id else None
+    copy_warning=""
+    if copy_source:
+        source_lines=list(copy_source.lines.select_related("product").order_by("pk"))
+        partially_received=copy_source.status==PurchaseOrder.Status.APPROVED and any(line.quantity_received>0 for line in source_lines)
+        mixed_fulfillment=partially_received and any(line.quantity_received>=line.quantity for line in source_lines)
+        unavailable=(len(source_lines)<1 or len(source_lines)>5 or copy_source.supplier.is_archived or
+            not copy_source.location.is_active or any(line.product.is_archived for line in source_lines) or mixed_fulfillment)
+        if unavailable:
+            if mixed_fulfillment:
+                copy_warning=(f"Purchase order #{copy_source.pk} cannot be copied automatically because it has an already fully received line alongside partially received lines. "
+                    "No lines were silently omitted; start a regular purchase order and choose active records.")
+            else:
+                copy_warning=(f"Purchase order #{copy_source.pk} cannot be copied automatically because it has no lines, more than five lines, "
+                    "or an archived supplier, location, or product. No lines were silently omitted; start a regular purchase order and choose active records.")
+        else:
+            has_open_commitment=copy_source.status==PurchaseOrder.Status.APPROVED and any(line.quantity_received<line.quantity for line in source_lines)
+            copy_warning=(f"Prefilled from purchase order #{copy_source.pk}. Review supplier, location and quantities before creating this new draft. "
+                + ("Quantities use each line's outstanding balance; check other open purchases before approving. " if partially_received else "")
+                + ("The source still has quantities open; check existing supplier commitments before approving. " if has_open_commitment and not partially_received else "")
+                + "This creates a regular draft only; it does not message the supplier, approve the order, or change stock.")
+            if request.method=="GET":
+                initial={"copy_from":copy_source.pk,"supplier":copy_source.supplier_id,"location":copy_source.location_id}
+                for index,line in enumerate(source_lines,1):
+                    suffix="" if index==1 else f"_{index}"
+                    initial[f"product{suffix}"]=line.product_id
+                    open_quantity=line.quantity-line.quantity_received
+                    quantity=(open_quantity if partially_received else line.quantity)
+                    initial[f"quantity{suffix}"]=format(quantity,"f")
     if token and request.method=="GET":
         from .services import load_reorder_suggestions
         try:
@@ -516,7 +546,7 @@ def purchase_order_create(request):
         except CommerceError as exc: form.add_error(None,str(exc))
         else: messages.success(request,"Draft purchase order created. Approve it before receiving stock."); return redirect("purchase_order_list")
     has_suppliers=Party.objects.filter(organization=org,kind=Party.Kind.SUPPLIER,is_archived=False).exists()
-    return render(request,"commerce/purchase_order_form.html",{"form":form,"has_suppliers":has_suppliers,"assisted":bool(token)})
+    return render(request,"commerce/purchase_order_form.html",{"form":form,"has_suppliers":has_suppliers,"assisted":bool(token),"copy_source":copy_source,"copy_warning":copy_warning})
 
 @membership_required(WRITE_ROLES)
 @require_http_methods(["POST"])

@@ -1086,6 +1086,96 @@ class CommerceWorkflowTests(TestCase):
         self.assertEqual(response.status_code,302)
         self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,Decimal("12.000"))
 
+    def test_repeat_purchase_order_prefills_open_balance_and_creates_fresh_draft_only(self):
+        second=create_product(organization=self.org,actor=self.user,category=self.product.category,name="Repeat purchase item",existing_code="PUR-REPEAT")
+        before=StockBalance.objects.get(product=self.product,location=self.location).on_hand
+        source=create_purchase_order(organization=self.org,actor=self.user,supplier=self.supplier,location=self.location,
+            lines=[(self.product.pk,"8"),(second.pk,"4")])
+        approve_purchase_order(organization=self.org,actor=self.user,order=source)
+        source_line=source.lines.get(product=self.product)
+        receive_purchase_order(organization=self.org,actor=self.user,order=source,idempotency_key=uuid.uuid4(),quantities={source_line.pk:"3"})
+        self.client.force_login(self.user)
+        url=reverse("purchase_order_create")
+        response=self.client.get(url,{"copy_from":source.pk})
+        self.assertEqual(response.status_code,200)
+        self.assertContains(response,"outstanding balance")
+        initial=response.context["form"].initial
+        self.assertEqual(initial["supplier"],self.supplier.pk)
+        self.assertEqual(initial["location"],self.location.pk)
+        self.assertEqual(initial["product"],self.product.pk)
+        self.assertEqual(initial["quantity"],"5.000")
+        self.assertEqual(initial["quantity_2"],"4.000")
+        self.assertEqual(PurchaseOrder.objects.filter(organization=self.org).count(),1)
+        self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,before+Decimal("3"))
+
+        response=self.client.post(url,{"copy_from":str(source.pk),"supplier":str(self.supplier.pk),"location":str(self.location.pk),
+            "product":str(self.product.pk),"quantity":"2","product_2":str(second.pk),"quantity_2":"4"})
+        self.assertEqual(response.status_code,302)
+        repeat=PurchaseOrder.objects.filter(organization=self.org).exclude(pk=source.pk).get()
+        self.assertEqual(repeat.status,PurchaseOrder.Status.DRAFT)
+        self.assertEqual(repeat.lines.get(product=self.product).quantity,Decimal("2.000"))
+        self.assertEqual(repeat.lines.get(product=second).quantity,Decimal("4.000"))
+        source.refresh_from_db()
+        source_line.refresh_from_db()
+        self.assertEqual(source.status,PurchaseOrder.Status.APPROVED)
+        self.assertEqual(source_line.quantity_received,Decimal("3.000"))
+        self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,before+Decimal("3"))
+
+    def test_repeat_purchase_order_refuses_mixed_fully_and_partially_received_lines(self):
+        second=create_product(organization=self.org,actor=self.user,category=self.product.category,name="Mixed receipt item",existing_code="PUR-MIXED")
+        source=create_purchase_order(organization=self.org,actor=self.user,supplier=self.supplier,location=self.location,
+            lines=[(self.product.pk,"5"),(second.pk,"3")])
+        approve_purchase_order(organization=self.org,actor=self.user,order=source)
+        lines={line.product_id:line for line in source.lines.all()}
+        receive_purchase_order(organization=self.org,actor=self.user,order=source,idempotency_key=uuid.uuid4(),quantities={
+            lines[self.product.pk].pk:"5",lines[second.pk].pk:"1"})
+        self.client.force_login(self.user)
+        response=self.client.get(reverse("purchase_order_create"),{"copy_from":source.pk})
+        self.assertContains(response,"already fully received line")
+        self.assertFalse(response.context["form"].initial)
+
+    def test_repeat_purchase_order_is_tenant_scoped_and_never_truncates_unavailable_source(self):
+        source=create_purchase_order(organization=self.org,actor=self.user,supplier=self.supplier,location=self.location,lines=[(self.product.pk,"2")])
+        self.client.force_login(self.user)
+        url=reverse("purchase_order_create")
+        foreign=Organization.objects.create(name="Foreign purchase repeat workspace")
+        other_user=User.objects.create_user(username="foreign-purchase-repeat",password="test-pass-12345")
+        Membership.objects.create(user=other_user,organization=foreign,role=Membership.Role.OWNER)
+        self.client.force_login(other_user)
+        self.assertEqual(self.client.get(url,{"copy_from":source.pk}).status_code,404)
+        self.assertEqual(self.client.post(url,{"copy_from":source.pk}).status_code,404)
+        self.client.force_login(self.user)
+        Party.objects.filter(pk=self.supplier.pk).update(is_archived=True)
+        response=self.client.get(url,{"copy_from":source.pk})
+        self.assertContains(response,"No lines were silently omitted")
+        self.assertFalse(response.context["form"].initial)
+        StockLocation.objects.filter(pk=self.location.pk).update(is_active=True)
+        second=create_product(organization=self.org,actor=self.user,category=self.product.category,name="Archived repeat item",existing_code="PUR-ARCHIVED")
+        archived_source=create_purchase_order(organization=self.org,actor=self.user,supplier=self.supplier,location=self.location,lines=[(second.pk,"2")])
+        Product.objects.filter(pk=second.pk).update(is_archived=True)
+        response=self.client.get(url,{"copy_from":archived_source.pk})
+        self.assertContains(response,"No lines were silently omitted")
+        self.assertFalse(response.context["form"].initial)
+        Party.objects.filter(pk=self.supplier.pk).update(is_archived=False)
+        StockLocation.objects.filter(pk=self.location.pk).update(is_active=False)
+        response=self.client.get(url,{"copy_from":source.pk})
+        self.assertContains(response,"No lines were silently omitted")
+        self.assertFalse(response.context["form"].initial)
+
+    def test_repeat_purchase_order_refuses_more_than_five_lines_without_truncating(self):
+        products=[self.product]
+        for index in range(5):
+            products.append(create_product(organization=self.org,actor=self.user,category=self.product.category,
+                name=f"Repeat PO limit {index}",existing_code=f"PO-LIMIT-{index}"))
+        source=create_purchase_order(organization=self.org,actor=self.user,supplier=self.supplier,location=self.location,
+            lines=[(product.pk,"2") for product in products])
+        self.client.force_login(self.user)
+        response=self.client.get(reverse("purchase_order_create"),{"copy_from":source.pk})
+        self.assertEqual(response.status_code,200)
+        self.assertContains(response,"more than five lines")
+        self.assertFalse(response.context["form"].initial)
+        self.assertEqual(source.lines.count(),6)
+
     def test_bulk_dispatch_form_rejects_overage_then_posts_selected_lines(self):
         from .models import DispatchRequest
         second=create_product(organization=self.org,actor=self.user,category=self.product.category,name="Second filter")
