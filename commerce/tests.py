@@ -403,6 +403,38 @@ class CommerceWorkflowTests(TestCase):
         self.assertNotIn("Private delivery",raw)
         self.assertContains(self.client.get(reverse("order_list")),reverse("delivery_note_export"))
 
+    def test_order_confirmation_is_a_tenant_scoped_read_only_print_document(self):
+        order=self.order(5)
+        line=order.lines.get()
+        line.description="Saved confirmation description"
+        line.save(update_fields=("description",))
+        self.product.name="Renamed catalogue part"
+        self.product.save(update_fields=("name","updated_at"))
+        dispatch_order(organization=self.org,actor=self.user,order=order,idempotency_key=uuid.uuid4(),quantities={line.pk:"2"})
+        self.client.force_login(self.user)
+        url=reverse("order_confirmation",args=(order.pk,))
+        before=(StockMovement.objects.count(),StockBalance.objects.get(product=self.product,location=self.location).on_hand,
+            order.stock_reservations.get().quantity_fulfilled,order.stock_reservations.get().open_quantity)
+        response=self.client.get(url)
+        self.assertEqual(response.status_code,200)
+        self.assertIn("no-store",response["Cache-Control"])
+        self.assertContains(response,"SALES ORDER CONFIRMATION")
+        self.assertContains(response,"Saved confirmation description")
+        self.assertNotContains(response,"Renamed catalogue part")
+        self.assertContains(response,self.product.primary_code)
+        self.assertContains(response,"5.000")
+        self.assertContains(response,"2.000")
+        self.assertContains(response,"3.000")
+        self.assertContains(response,"Prices, currency, tax and payment terms are not shown")
+        self.assertNotContains(response,"2.50")
+        self.assertEqual((StockMovement.objects.count(),StockBalance.objects.get(product=self.product,location=self.location).on_hand,
+            order.stock_reservations.get().quantity_fulfilled,order.stock_reservations.get().open_quantity),before)
+        foreign=Organization.objects.create(name="Order confirmation foreign workspace")
+        foreign_user=User.objects.create_user(username="foreign-order-confirmation",password="test-pass-12345")
+        Membership.objects.create(user=foreign_user,organization=foreign,role=Membership.Role.OWNER)
+        self.client.force_login(foreign_user)
+        self.assertEqual(self.client.get(url).status_code,404)
+
     def test_final_dispatch_replay_and_adjustment_reservation_guard(self):
         order=self.order(); line=order.lines.get(); key=uuid.uuid4()
         dispatch_order(organization=self.org,actor=self.user,order=order,idempotency_key=key,quantities={line.pk:"5"})

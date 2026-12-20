@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% load static %}
+{% block title %}Order confirmation · #{{ order.pk }} · TitanByte{% endblock %}
+{% block extra_head %}<link rel="stylesheet" href="{% static 'purchase_order_print.css' %}">{% endblock %}
+{% block content %}
+<article class="purchase-document">
+  <header class="document-header">
+    <div><p class="eyebrow">SALES ORDER CONFIRMATION</p><h1>Order #{{ order.pk }}</h1><p>{{ order.get_status_display }}</p></div>
+    <div class="document-actions"><button class="button" type="button" onclick="window.print()">Print / save as PDF</button><a class="button secondary" href="{% url 'order_detail' order.pk %}">Back to order</a></div>
+  </header>
+  <section class="document-meta" aria-label="Order details">
+    <div><strong>Customer</strong><br>{{ order.customer.name }}</div>
+    <div><strong>Fulfilment location</strong><br>{{ order.location.name }} ({{ order.location.code }})</div>
+    <div><strong>Order created</strong><br>{{ order.created_at|date:"j F Y, H:i" }}</div>
+    <div><strong>Order status</strong><br>{{ order.get_status_display }}</div>
+  </section>
+  <h2>Order items</h2>
+  <div class="table-wrap"><table><thead><tr><th>Stock code</th><th>Product / saved order description</th><th>Ordered</th><th>Dispatched</th><th>Remaining</th></tr></thead><tbody>
+    {% for line in confirmation_lines %}<tr><td>{{ line.product.primary_code }}</td><td>{{ line.description }}</td><td>{{ line.ordered }}</td><td>{{ line.fulfilled }}</td><td>{{ line.to_pick }}</td></tr>{% empty %}<tr><td colspan="5">No order items were recorded.</td></tr>{% endfor %}
+  </tbody></table></div>
+  <p class="document-note"><strong>Operational order confirmation.</strong> Prices, currency, tax and payment terms are not shown because no commercial settings are configured for this workspace. This document does not send an order or change its status or stock.</p>
+</article>
+{% endblock %}

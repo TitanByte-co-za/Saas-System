@@ -235,6 +235,30 @@ def order_detail(request,order_id):
     dispatches=DispatchRequest.objects.filter(organization=org,sales_order=order).annotate(line_count=Count("lines")).order_by("-created_at")
     return render(request,"commerce/order_detail.html",{"order":order,"lines":lines,"reservations":reservations,"dispatches":dispatches})
 
+def _sales_order_document_lines(order,organization):
+    lines=list(order.lines.select_related("product").prefetch_related("product__codes").order_by("pk"))
+    reservations={item.product_id:item for item in StockReservation.objects.filter(
+        organization=organization,sales_order=order,location=order.location).select_related("product")}
+    return [{
+        "product":line.product,
+        "description":line.description or line.product.name,
+        "ordered":line.quantity,
+        "fulfilled":reservations[line.product_id].quantity_fulfilled if line.product_id in reservations else Decimal("0"),
+        "to_pick":reservations[line.product_id].open_quantity if line.product_id in reservations else Decimal("0"),
+    } for line in lines]
+
+@membership_required()
+@never_cache
+@require_GET
+def order_confirmation(request,order_id):
+    org=request.membership.organization
+    order=get_object_or_404(SalesOrder.objects.filter(organization=org).select_related("customer","location"),pk=order_id)
+    response=render(request,"commerce/order_confirmation.html",{
+        "order":order,"confirmation_lines":_sales_order_document_lines(order,org),
+    })
+    response["Cache-Control"]="private, no-store"
+    return response
+
 @membership_required()
 @never_cache
 @require_GET
@@ -256,20 +280,9 @@ def order_picking_list(request,order_id):
     """Render a tenant-scoped, read-only live worksheet for warehouse picking."""
     org=request.membership.organization
     order=get_object_or_404(SalesOrder.objects.filter(organization=org).select_related("customer","location"),pk=order_id)
-    lines=list(order.lines.select_related("product").prefetch_related("product__codes").order_by("pk"))
-    reservations={item.product_id:item for item in StockReservation.objects.filter(
-        organization=org,sales_order=order,location=order.location).select_related("product")}
-    picking_lines=[]
-    for line in lines:
-        reservation=reservations.get(line.product_id)
-        picking_lines.append({
-            "product":line.product,
-            "description":line.description or line.product.name,
-            "ordered":line.quantity,
-            "fulfilled":reservation.quantity_fulfilled if reservation else Decimal("0"),
-            "to_pick":reservation.open_quantity if reservation else Decimal("0"),
-        })
-    response=render(request,"commerce/order_picking_list.html",{"order":order,"picking_lines":picking_lines})
+    response=render(request,"commerce/order_picking_list.html",{
+        "order":order,"picking_lines":_sales_order_document_lines(order,org),
+    })
     response["Cache-Control"]="private, no-store"
     return response
 
