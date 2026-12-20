@@ -19,7 +19,7 @@ def import_upload(request):
         column_mapping = {
             field: form.cleaned_data[f"source_{field}"]
             for field in (
-                "product_name", "category", "stock_code", "alternate_codes", "unit",
+                "product_name", "category", "stock_code", "alternate_codes", "supplier_codes", "unit",
                 "description", "is_archived", "location_code", "quantity",
             ) if form.cleaned_data.get(f"source_{field}")
         }
@@ -58,6 +58,7 @@ def import_row_edit(request, batch_id, row_id):
         "category": raw_values.get("category", data.get("category_name", "")),
         "stock_code": raw_values.get("stock_code", data.get("stock_code", "")),
         "alternate_codes": raw_values.get("alternate_codes", "|".join(data.get("alternate_codes", []))),
+        "supplier_codes": raw_values.get("supplier_codes", json.dumps([{"supplier": item.get("supplier_name", ""), "code": item.get("code", "")} for item in data.get("supplier_codes", [])], ensure_ascii=False)),
         "unit": raw_values.get("unit", data.get("unit", "each")),
         "description": raw_values.get("description", data.get("description", "")),
         "is_archived": archived_choice,
@@ -142,7 +143,7 @@ def export_products(request):
 @membership_required()
 @require_GET
 def import_template(request):
-    response = StreamingHttpResponse(["product_name,category,stock_code,alternate_codes,unit,description,is_archived,location_code,quantity\r\n"], content_type="text/csv; charset=utf-8")
+    response = StreamingHttpResponse(["product_name,category,stock_code,alternate_codes,supplier_codes,unit,description,is_archived,location_code,quantity\r\n"], content_type="text/csv; charset=utf-8")
     response["Content-Disposition"] = 'attachment; filename="stocksystem-import-template.csv"'
     response["X-Content-Type-Options"] = "nosniff"
     return response

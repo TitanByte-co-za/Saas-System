@@ -9,6 +9,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import PurePath
 
 from defusedxml.common import DefusedXmlException
+from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
 from django.utils import timezone
 from openpyxl import load_workbook
@@ -47,7 +48,7 @@ def _has_cell_data(value):
 
 MAPPABLE_FIELDS = {
     "product_name", "category", "stock_code", "alternate_codes", "unit",
-    "description", "is_archived", "location_code", "quantity",
+    "supplier_codes", "description", "is_archived", "location_code", "quantity",
 }
 
 
@@ -153,10 +154,19 @@ def _read_records(content, filename, column_mapping=None):
 def _validate_records(organization, records, row_numbers=None):
     categories = {item.name.casefold(): item for item in Category.objects.filter(organization=organization)}
     locations = {item.code.upper(): item for item in StockLocation.objects.filter(organization=organization, is_active=True)}
+    from commerce.models import Party
+    suppliers = {item.name.strip().casefold(): item for item in Party.objects.filter(
+        organization=organization, kind=Party.Kind.SUPPLIER, is_archived=False)}
+    from commerce.models import SupplierProductCode
+    existing_supplier_codes = {(supplier_id, code): product_id for supplier_id, code, product_id in SupplierProductCode.objects.filter(
+        organization=organization, supplier__organization=organization,
+        supplier__kind=Party.Kind.SUPPLIER, product__organization=organization,
+    ).values_list("supplier_id", "code", "product_id")}
     existing_code_rows = list(ProductCode.objects.filter(organization=organization).select_related("product", "product__category"))
     existing_codes = {item.code for item in existing_code_rows}
     existing_by_code = {item.code: item.product for item in existing_code_rows}
     seen_codes = {}
+    seen_supplier_codes = {}
     product_groups = {}
     staged = []
     for index, data in enumerate(records):
@@ -204,6 +214,47 @@ def _validate_records(organization, records, row_numbers=None):
             else:
                 aliases.append(alias)
             row_aliases.add(alias)
+        raw_supplier_codes = data.get("supplier_codes", "")
+        supplier_codes = []
+        if len(raw_supplier_codes) > 4000:
+            errors.append("Supplier codes JSON must be 4,000 characters or fewer.")
+        elif raw_supplier_codes.strip():
+            try:
+                parsed_supplier_codes = json.loads(raw_supplier_codes)
+                if not isinstance(parsed_supplier_codes, list) or len(parsed_supplier_codes) > 50:
+                    raise ValueError
+                seen_supplier_pairs = set()
+                for entry in parsed_supplier_codes:
+                    if not isinstance(entry, dict) or set(entry) != {"supplier", "code"}:
+                        raise ValueError
+                    supplier_name, supplier_code = entry["supplier"], entry["code"]
+                    if not isinstance(supplier_name, str) or not supplier_name.strip() or len(supplier_name.strip()) > 200 or not isinstance(supplier_code, str):
+                        raise ValueError
+                    supplier = suppliers.get(supplier_name.strip().casefold())
+                    if supplier is None:
+                        errors.append(f"Active supplier '{supplier_name.strip()}' was not found in this organization.")
+                        continue
+                    try:
+                        supplier_code = validate_code(supplier_code)
+                    except ValueError as error:
+                        errors.append(f"Supplier code for {supplier.name}: {error}")
+                        continue
+                    pair = (supplier.pk, supplier_code)
+                    if pair in seen_supplier_pairs:
+                        errors.append(f"Supplier code {supplier_code} is repeated for {supplier.name}.")
+                        continue
+                    if pair in existing_supplier_codes and existing_supplier_codes[pair] != getattr(existing_by_code.get(code), "pk", None):
+                        errors.append(f"Supplier code {supplier_code} is already assigned for {supplier.name}; review the existing mapping.")
+                        continue
+                    previous_group = seen_supplier_codes.get(pair)
+                    if previous_group is not None and previous_group != group_key:
+                        errors.append(f"Supplier code {supplier_code} is repeated for {supplier.name} on another product row.")
+                        continue
+                    seen_supplier_codes[pair] = group_key
+                    seen_supplier_pairs.add(pair)
+                    supplier_codes.append({"supplier_id": supplier.pk, "supplier_name": supplier.name, "code": supplier_code})
+            except (ValueError, TypeError, json.JSONDecodeError):
+                errors.append('Supplier codes must be a JSON array of objects with exactly "supplier" and "code" string fields (up to 50 entries).')
         quantity_text = data.get("quantity", "0") or "0"
         try:
             if len(quantity_text) > 24:
@@ -237,7 +288,8 @@ def _validate_records(organization, records, row_numbers=None):
         else:
             is_archived = False
             errors.append("is_archived must be true/false, yes/no, or 1/0.")
-        identity = (category.pk if category else None, name.casefold(), tuple(sorted(set(aliases))), unit, description, is_archived)
+        supplier_identity = tuple(sorted((item["supplier_id"], item["code"]) for item in supplier_codes))
+        identity = (category.pk if category else None, name.casefold(), tuple(sorted(set(aliases))), supplier_identity, unit, description, is_archived)
         group = product_groups.get(group_key)
         if code:
             seen = seen_codes.get(code)
@@ -258,7 +310,7 @@ def _validate_records(organization, records, row_numbers=None):
         if group is None:
             product_groups[group_key] = {"identity": identity, "locations": set()}
         elif group["identity"] != identity:
-            errors.append("Rows with the same primary stock code must have identical product details and alternate codes.")
+            errors.append("Rows with the same primary stock code must have identical product details, alternate codes and supplier codes.")
         location_identity = location.pk if location else None
         group = product_groups[group_key]
         if location_identity in group["locations"]:
@@ -268,7 +320,7 @@ def _validate_records(organization, records, row_numbers=None):
         staged.append({"row_number": row_number, "data": {
             "product_name": name, "category_name": category.name if category else category_name,
             "category_id": category.pk if category else None,
-            "stock_code": code, "alternate_codes": aliases, "quantity": format(quantity, "f"),
+            "stock_code": code, "alternate_codes": aliases, "supplier_codes": supplier_codes, "quantity": format(quantity, "f"),
             "location_code": location.code if location else location_code,
             "location_id": location.pk if location else None, "unit": (data.get("unit", "each") or "each")[:24],
             "description": description, "is_archived": is_archived, "group_key": group_key,
@@ -281,7 +333,7 @@ def _validate_records(organization, records, row_numbers=None):
             # Keep original canonical text so a correction to one field cannot
             # accidentally erase another field's overlength validation error.
             "raw_values": {key: data.get(key, "") for key in (
-                "product_name", "category", "stock_code", "alternate_codes", "unit",
+                "product_name", "category", "stock_code", "alternate_codes", "supplier_codes", "unit",
                 "description", "is_archived", "location_code", "quantity",
             )},
         }, "errors": errors})
@@ -401,6 +453,13 @@ def commit_import(*, organization, actor, batch_id):
                 raise ImportValidationError("A category changed after preview. Upload the file again for a fresh preview.")
             try:
                 product = create_product(organization=organization, actor=actor, category=category, name=data["product_name"], existing_code=data["stock_code"], alternate_codes=data["alternate_codes"], unit=data["unit"], description=data["description"])
+                from commerce.sourcing import add_supplier_product_code
+                for supplier_code in data.get("supplier_codes", []):
+                    try:
+                        add_supplier_product_code(organization=organization, actor=actor, product_id=product.pk,
+                            supplier_id=supplier_code["supplier_id"], code=supplier_code["code"])
+                    except (IntegrityError, ValueError, ValidationError) as error:
+                        raise ImportValidationError("A supplier code or supplier changed after preview. Refresh the import to review the conflict.") from error
             except (CodeConflict, IntegrityError, ValueError) as error:
                 # The outer transaction rolls back every earlier row and the batch status.
                 raise ImportValidationError("A product code changed after preview. Upload the file again to review the conflict.") from error
@@ -438,6 +497,7 @@ def revalidate_import_batch(*, organization, actor, batch_id):
         records.append(data.get("raw_values") if isinstance(data.get("raw_values"),dict) else {
             "product_name":data.get("product_name",""),"category":data.get("category_name",""),
             "stock_code":data.get("stock_code",""),"alternate_codes":"|".join(data.get("alternate_codes",[])),
+            "supplier_codes":json.dumps([{"supplier":item.get("supplier_name", ""),"code":item.get("code", "")} for item in data.get("supplier_codes", [])]),
             "unit":data.get("unit","each"),"description":data.get("description",""),
             "is_archived":"true" if data.get("is_archived") else "false",
             "location_code":data.get("location_code",""),"quantity":data.get("quantity","0"),
@@ -478,6 +538,7 @@ def correct_import_row(*, organization, actor, batch_id, row_id, values):
             "category": data.get("category_name", ""),
             "stock_code": data.get("stock_code", ""),
             "alternate_codes": "|".join(data.get("alternate_codes", [])),
+            "supplier_codes": json.dumps([{"supplier":item.get("supplier_name", ""),"code":item.get("code", "")} for item in data.get("supplier_codes", [])]),
             "unit": data.get("unit", "each"),
             "description": data.get("description", ""),
             "is_archived": "true" if data.get("is_archived") else "false",

@@ -351,6 +351,114 @@ class ProductImportTests(TestCase):
         self.assertEqual(json.loads(row["supplier_codes"]),[{"supplier":"Supplier A","code":"VENDOR-42"}])
         self.assertNotIn("Other Tenant Item", body)
 
+    def test_supplier_codes_round_trip_export_to_new_products_with_multi_location_rows(self):
+        from commerce.models import Party, SupplierProductCode
+        category = Category.objects.get(organization=self.organization, name="Filters")
+        supplier = Party.objects.create(organization=self.organization, kind=Party.Kind.SUPPLIER, name="Round Trip Supplier")
+        product = create_product(organization=self.organization, actor=self.user, category=category,
+            name="Supplier round trip", existing_code="ROUNDTRIP1", alternate_codes=["OLDROUND1"])
+        SupplierProductCode.objects.create(organization=self.organization, supplier=supplier, product=product, code="VENDOR-ROUND1")
+        branch = StockLocation.objects.create(organization=self.organization, name="Branch", code="BRANCH")
+        apply_stock_transaction(organization=self.organization, actor=self.user, product_id=product.pk, kind="receive",
+            changes=[(StockLocation.objects.get(organization=self.organization, code="MAIN"), Decimal("3"))], reason="Opening", idempotency_key=uuid.uuid4())
+        apply_stock_transaction(organization=self.organization, actor=self.user, product_id=product.pk, kind="receive",
+            changes=[(branch, Decimal("5"))], reason="Opening", idempotency_key=uuid.uuid4())
+        exported = self.client.get(reverse("export_products"))
+        target = Organization.objects.create(name="Round Trip Target")
+        target_user = User.objects.create_user(username="roundtrip", password="test-pass-12345")
+        Membership.objects.create(user=target_user, organization=target, role=Membership.Role.OWNER)
+        Category.objects.create(organization=target, name="Filters", code_prefix="FIL")
+        StockLocation.objects.create(organization=target, name="Main", code="MAIN")
+        StockLocation.objects.create(organization=target, name="Branch", code="BRANCH")
+        Party.objects.create(organization=target, kind=Party.Kind.SUPPLIER, name="Round Trip Supplier")
+        self.client.force_login(target_user)
+        response = self.client.post(reverse("import_upload"), {"file": SimpleUploadedFile("export.csv", b"".join(exported.streaming_content))})
+        self.assertEqual(response.status_code, 302)
+        batch = ImportBatch.objects.get(organization=target)
+        self.assertEqual(list(batch.rows.values_list("errors", flat=True)), [[], []])
+        self.client.post(reverse("import_commit", args=(batch.pk,)))
+        imported = Product.objects.get(organization=target, name="Supplier round trip")
+        refs = imported.supplier_codes.select_related("supplier")
+        self.assertEqual(list(refs.values_list("supplier__name", "code")), [("Round Trip Supplier", "VENDOR-ROUND1")])
+        self.assertEqual(set(imported.codes.values_list("code", flat=True)), {"ROUNDTRIP1", "OLDROUND1"})
+        self.assertEqual(set(imported.balances.select_related("location").values_list("location__code", "on_hand")),
+            {("MAIN", Decimal("3.000")), ("BRANCH", Decimal("5.000"))})
+
+    def test_supplier_code_json_validation_rejects_malformed_unknown_tenant_and_duplicates(self):
+        from commerce.models import Party
+        supplier = Party.objects.create(organization=self.organization, kind=Party.Kind.SUPPLIER, name="Local Supplier")
+        other = Organization.objects.create(name="Foreign Supplier Org")
+        Party.objects.create(organization=other, kind=Party.Kind.SUPPLIER, name="Foreign Supplier")
+        rows = [
+            ("malformed", "not-json", "Supplier codes must be a JSON array"),
+            ("shape", '[{"supplier":"Local Supplier","code":"A","extra":1}]', "Supplier codes must be a JSON array"),
+            ("unknown", '[{"supplier":"Foreign Supplier","code":"FOREIGN-1"}]', "Active supplier 'Foreign Supplier' was not found"),
+            ("duplicate", '[{"supplier":"Local Supplier","code":"LOCAL-1"},{"supplier":"Local Supplier","code":"LOCAL-1"}]', "Supplier code LOCAL-1 is repeated"),
+            ("bad-code", '[{"supplier":"Local Supplier","code":"??BAD"}]', "Supplier code for Local Supplier"),
+        ]
+        for stock_code, supplier_json, expected in rows:
+            buffer = io.StringIO(newline="")
+            writer = csv.writer(buffer)
+            writer.writerow(("product_name", "category", "stock_code", "supplier_codes"))
+            writer.writerow(("Item", "Filters", stock_code, supplier_json))
+            self.upload_csv(buffer.getvalue())
+            batch = ImportBatch.objects.filter(organization=self.organization).latest("created_at")
+            self.assertTrue(any(expected in error for error in batch.rows.get().errors), (stock_code, batch.rows.get().errors))
+            batch.delete()
+
+    def test_supplier_code_column_supports_exact_custom_mapping(self):
+        from commerce.models import Party
+        supplier = Party.objects.create(organization=self.organization, kind=Party.Kind.SUPPLIER, name="Mapped Supplier")
+        buffer = io.StringIO(newline="")
+        writer = csv.writer(buffer)
+        writer.writerow(("product_name", "category", "stock_code", "Vendor References"))
+        writer.writerow(("Mapped item", "Filters", "MAPPED01", json.dumps([{"supplier": "Mapped Supplier", "code": "MAPPED-V1"}])))
+        upload = SimpleUploadedFile("custom.csv", buffer.getvalue().encode(), content_type="text/csv")
+        response = self.client.post(reverse("import_upload"), {"file": upload, "source_supplier_codes": "Vendor References"})
+        self.assertEqual(response.status_code, 302)
+        batch = ImportBatch.objects.get(organization=self.organization)
+        row = batch.rows.get()
+        self.assertEqual(row.errors, [])
+        self.assertEqual(row.data["supplier_codes"], [{"supplier_id": supplier.pk, "supplier_name": "Mapped Supplier", "code": "MAPPED-V1"}])
+        self.client.post(reverse("import_revalidate", args=(batch.pk,)))
+        row.refresh_from_db()
+        self.assertEqual(row.errors, [])
+        self.assertEqual(row.data["supplier_codes"][0]["code"], "MAPPED-V1")
+        self.client.post(reverse("import_commit", args=(batch.pk,)))
+        imported = Product.objects.get(organization=self.organization, name="Mapped item")
+        self.assertEqual(list(imported.supplier_codes.values_list("supplier_id", "code")), [(supplier.pk, "MAPPED-V1")])
+
+    def test_supplier_code_cannot_be_assigned_to_two_imported_products(self):
+        from commerce.models import Party
+        Party.objects.create(organization=self.organization, kind=Party.Kind.SUPPLIER, name="Shared Code Supplier")
+        refs = json.dumps([{"supplier": "Shared Code Supplier", "code": "SHARED-V1"}])
+        buffer = io.StringIO(newline="")
+        writer = csv.writer(buffer)
+        writer.writerow(("product_name", "category", "stock_code", "supplier_codes"))
+        writer.writerow(("First item", "Filters", "FIRST001", refs))
+        writer.writerow(("Second item", "Filters", "SECOND01", refs))
+        self.upload_csv(buffer.getvalue())
+        rows = list(ImportBatch.objects.get(organization=self.organization).rows.order_by("row_number"))
+        self.assertEqual(rows[0].errors, [])
+        self.assertTrue(any("another product row" in error for error in rows[1].errors))
+
+    def test_supplier_code_import_requires_active_existing_local_supplier_and_ignores_existing_product_resolution(self):
+        from commerce.models import Party, SupplierProductCode
+        category = Category.objects.get(organization=self.organization, name="Filters")
+        existing = create_product(organization=self.organization, actor=self.user, category=category, name="Existing supplier ref", existing_code="SUPREF01")
+        supplier = Party.objects.create(organization=self.organization, kind=Party.Kind.SUPPLIER, name="Existing Supplier")
+        SupplierProductCode.objects.create(organization=self.organization, supplier=supplier, product=existing, code="EXIST-VENDOR")
+        self.upload_csv('product_name,category,stock_code,supplier_codes,location_code,quantity\nChanged,Filters,SUPREF01,"[{""supplier"":""Existing Supplier"",""code"":""NEW-VENDOR""}]",MAIN,2\n')
+        batch = ImportBatch.objects.get(organization=self.organization)
+        row = batch.rows.get()
+        self.assertTrue(row.errors)
+        self.client.post(reverse("import_use_existing", args=(batch.pk, row.pk)))
+        self.client.post(reverse("import_commit", args=(batch.pk,)))
+        existing.refresh_from_db()
+        self.assertEqual(existing.name, "Existing supplier ref")
+        self.assertEqual(list(existing.supplier_codes.values_list("code", flat=True)), ["EXIST-VENDOR"])
+        self.assertContains(self.client.get(reverse("import_detail", args=(batch.pk,))), "Supplier references in this row are ignored")
+
     def test_multi_location_export_round_trips_as_one_product(self):
         category = Category.objects.get(organization=self.organization, name="Filters")
         product = create_product(
