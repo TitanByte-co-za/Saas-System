@@ -8,7 +8,7 @@ from accounts.services import WRITE_ROLES, membership_required
 from catalog.models import Product
 from .forms import ImportRowCorrectionForm, ImportUploadForm
 from .models import ImportBatch, ImportRow
-from .services import ImportValidationError, commit_import, correct_import_row, csv_safe, preview_import, use_existing_import_product
+from .services import ImportValidationError, commit_import, correct_import_row, csv_safe, preview_import, revalidate_import_batch, use_existing_import_product
 
 @membership_required(WRITE_ROLES)
 @require_http_methods(["GET", "POST"])
@@ -95,6 +95,17 @@ def import_commit(request, batch_id):
     else:
         messages.success(request, "Import completed." if created else "This import was already completed; no duplicate rows were added.")
     return redirect("import_detail", batch_id=batch_id)
+
+@membership_required(WRITE_ROLES)
+@require_POST
+def import_revalidate(request,batch_id):
+    try:
+        errors=revalidate_import_batch(organization=request.membership.organization,actor=request.user,batch_id=batch_id)
+    except ImportValidationError as error:
+        messages.error(request,str(error))
+    else:
+        messages.success(request,"Import rows checked again." if errors==0 else f"Import rows checked again. {errors} row(s) still need attention.")
+    return redirect("import_detail",batch_id=batch_id)
 
 class Echo:
     def write(self, value):

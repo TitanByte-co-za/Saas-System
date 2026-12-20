@@ -9,4 +9,5 @@ urlpatterns = [
     path("<uuid:batch_id>/rows/<int:row_id>/edit/", views.import_row_edit, name="import_row_edit"),
     path("<uuid:batch_id>/rows/<int:row_id>/use-existing/", views.import_use_existing, name="import_use_existing"),
     path("<uuid:batch_id>/commit/", views.import_commit, name="import_commit"),
+    path("<uuid:batch_id>/revalidate/", views.import_revalidate, name="import_revalidate"),
 ]

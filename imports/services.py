@@ -272,6 +272,8 @@ def _validate_records(organization, records, row_numbers=None):
             "location_code": location.code if location else location_code,
             "location_id": location.pk if location else None, "unit": (data.get("unit", "each") or "each")[:24],
             "description": description, "is_archived": is_archived, "group_key": group_key,
+            "needs_category_setup": category is None,
+            "needs_location_setup": quantity>0 and location is None,
             "matched_product": ({"id": matched_product.pk, "name": matched_product.name,
                 "primary_code": matched_product.primary_code, "category": matched_product.category.name,
                 "is_archived": matched_product.is_archived} if matched_product else None),
@@ -284,6 +286,26 @@ def _validate_records(organization, records, row_numbers=None):
             )},
         }, "errors": errors})
     return staged
+
+def _preserve_existing_code_resolutions(validated, rows):
+    """Keep explicit exact-code choices when an unchanged preview is rechecked."""
+    for prior,result in zip(rows,validated):
+        if prior.data.get("resolution")!="existing_opening_stock":
+            continue
+        old_match=prior.data.get("matched_product") or {}
+        match=result["data"].get("matched_product") or {}
+        code=prior.data.get("stock_code","")
+        if not code or prior.data.get("stock_code")!=result["data"].get("stock_code") or match.get("id")!=old_match.get("id") or match.get("is_archived"):
+            continue
+        # Opening-stock reuse ignores catalogue fields. If an edited/revalidated
+        # row changes any of them, require the manager to make that choice again.
+        catalogue_fields=("product_name","category_id","alternate_codes","unit","description","is_archived")
+        if any(prior.data.get(field)!=result["data"].get(field) for field in catalogue_fields):
+            continue
+        result["data"]["resolution"]="existing_opening_stock"
+        collision=f"Stock code {code} is already used; review it instead of merging products."
+        result["errors"]=[error for error in result["errors"] if error!=collision]
+    return validated
 
 def preview_import(*, organization, actor, uploaded_file, column_mapping=None):
     roles = (Membership.Role.OWNER, Membership.Role.ADMIN, Membership.Role.MANAGER)
@@ -399,6 +421,37 @@ def commit_import(*, organization, actor, batch_id):
 
 
 @transaction.atomic
+def revalidate_import_batch(*, organization, actor, batch_id):
+    """Refresh staged validation after the user creates missing tenant setup."""
+    roles = (Membership.Role.OWNER, Membership.Role.ADMIN, Membership.Role.MANAGER)
+    if not Membership.objects.filter(organization=organization, user=actor, is_active=True, role__in=roles).exists():
+        raise ImportValidationError("An active catalog manager membership is required.")
+    batch=ImportBatch.objects.select_for_update().filter(organization=organization,pk=batch_id,status=ImportBatch.Status.PREVIEW).first()
+    if batch is None:
+        raise ImportValidationError("An editable import preview was not found.")
+    rows=list(batch.rows.select_for_update().order_by("row_number"))
+    if any(row.errors and not isinstance(row.data.get("raw_values"),dict) for row in rows):
+        raise ImportValidationError("This older preview cannot be rechecked safely. Upload the original file again.")
+    records=[]
+    for row in rows:
+        data=row.data
+        records.append(data.get("raw_values") if isinstance(data.get("raw_values"),dict) else {
+            "product_name":data.get("product_name",""),"category":data.get("category_name",""),
+            "stock_code":data.get("stock_code",""),"alternate_codes":"|".join(data.get("alternate_codes",[])),
+            "unit":data.get("unit","each"),"description":data.get("description",""),
+            "is_archived":"true" if data.get("is_archived") else "false",
+            "location_code":data.get("location_code",""),"quantity":data.get("quantity","0"),
+        })
+    validated=_preserve_existing_code_resolutions(
+        _validate_records(organization,records,row_numbers=[row.row_number for row in rows]),rows)
+    for row,result in zip(rows,validated):
+        row.data=result["data"]
+        row.errors=result["errors"]
+    ImportRow.objects.bulk_update(rows,("data","errors"))
+    return sum(bool(row["errors"]) for row in validated)
+
+
+@transaction.atomic
 def correct_import_row(*, organization, actor, batch_id, row_id, values):
     """Correct one staged row, then recalculate validation for the whole batch."""
     roles = (Membership.Role.OWNER, Membership.Role.ADMIN, Membership.Role.MANAGER)
@@ -432,7 +485,8 @@ def correct_import_row(*, organization, actor, batch_id, row_id, values):
             "quantity": data.get("quantity", "0"),
         })
     records[rows.index(target)] = values
-    validated = _validate_records(organization, records, row_numbers=[row.row_number for row in rows])
+    validated = _preserve_existing_code_resolutions(
+        _validate_records(organization, records, row_numbers=[row.row_number for row in rows]),rows)
     for row, result in zip(rows, validated):
         row.data = result["data"]
         row.errors = result["errors"]

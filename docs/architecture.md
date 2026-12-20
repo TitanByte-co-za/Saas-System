@@ -82,6 +82,7 @@ erDiagram
 | `POST /imports/` | Stage CSV/XLSX rows for review | Owner/admin/manager; 5 MB, 500 rows |
 | `POST /imports/<uuid>/commit/` | Commit an error-free import and opening balances atomically | Owner/admin/manager; batch scoped to active organization |
 | `GET /imports/export.csv` | Export products, codes, locations, and balances | Any active member; formulas neutralized |
+| `POST /imports/<batch>/revalidate/` | Recheck a staged product import after missing categories or locations are created | Owner/admin/manager; preview batch and rows are locked and tenant-scoped; full row validation runs again before commit |
 | `/commerce/customers/` and `/commerce/customers/new/` | Browse/create/edit/archive/restore customers | Read for active members; writes owner/admin/manager |
 | `/commerce/suppliers/` and `/commerce/suppliers/new/` | Browse/create/edit/archive/restore suppliers | Read for active members; writes owner/admin/manager |
 | `/commerce/customers/export.csv`, `/commerce/suppliers/export.csv` | Export the tenant's customer or supplier directory, including archived records | Any active member; formula-neutralized UTF-8 CSV attachment with private no-store caching |

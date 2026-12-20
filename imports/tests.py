@@ -63,6 +63,11 @@ class ProductImportTests(TestCase):
             row.refresh_from_db()
             self.assertEqual(row.errors, [])
             self.assertEqual(row.data["resolution"], "existing_opening_stock")
+        self.client.post(reverse("import_revalidate",args=(batch.pk,)))
+        for row in rows:
+            row.refresh_from_db()
+            self.assertEqual(row.errors, [])
+            self.assertEqual(row.data["resolution"], "existing_opening_stock")
         self.client.post(reverse("import_commit", args=(batch.pk,)))
         existing.refresh_from_db()
         self.assertEqual(existing.name, "Current catalogue name")
@@ -92,6 +97,24 @@ class ProductImportTests(TestCase):
         self.assertEqual(response.status_code, 302)
         batch.refresh_from_db()
         self.assertEqual(batch.status, ImportBatch.Status.PREVIEW)
+        self.assertFalse(StockBalance.objects.filter(product=existing).exists())
+
+    def test_editing_catalogue_details_clears_existing_product_import_resolution(self):
+        category=Category.objects.get(organization=self.organization,name="Filters")
+        existing=create_product(organization=self.organization,actor=self.user,category=category,
+            name="Current catalogue name",existing_code="EDITEX1")
+        self.upload_csv("product_name,category,stock_code,location_code,quantity\nImported,Filters,EDITEX1,MAIN,2\n")
+        batch=ImportBatch.objects.get(organization=self.organization)
+        row=batch.rows.get()
+        self.client.post(reverse("import_use_existing",args=(batch.pk,row.pk)))
+        row.refresh_from_db()
+        payload={"product_name":"Changed imported name","category":"Filters","stock_code":"EDITEX1",
+            "alternate_codes":"","location_code":"MAIN","quantity":"2","unit":"each",
+            "description":"","is_archived":"false"}
+        self.client.post(reverse("import_row_edit",args=(batch.pk,row.pk)),payload)
+        row.refresh_from_db()
+        self.assertEqual(row.data["resolution"],"create")
+        self.assertTrue(any("Stock code EDITEX1 is already used" in error for error in row.errors))
         self.assertFalse(StockBalance.objects.filter(product=existing).exists())
 
     def test_existing_alternate_code_match_and_tenant_role_guards(self):
@@ -130,6 +153,30 @@ class ProductImportTests(TestCase):
         self.assertEqual(product.name,"Oil Filter")
         self.assertEqual(product.primary_code,"FILTER-9")
         self.assertEqual(StockBalance.objects.get(product=product).on_hand,Decimal("6.000"))
+
+    def test_missing_category_and_location_setup_can_be_prefilled_then_revalidated(self):
+        self.upload_csv("product_name,category,stock_code,location_code,quantity\nOil Filter,Small Parts,SMALL1,NEW1,4\n")
+        batch=ImportBatch.objects.get(organization=self.organization)
+        row=batch.rows.get()
+        self.assertTrue(row.data["needs_category_setup"])
+        self.assertTrue(row.data["needs_location_setup"])
+        detail=self.client.get(reverse("import_detail",args=(batch.pk,)))
+        self.assertContains(detail,"Create category")
+        self.assertContains(detail,"Set up location NEW1")
+        self.assertContains(detail,reverse("import_revalidate",args=(batch.pk,)))
+        category_page=self.client.get(reverse("category_create"),{"name":"Small Parts"})
+        self.assertEqual(category_page.context["form"].initial["name"],"Small Parts")
+        location_page=self.client.get(reverse("location_create"),{"code":"NEW1"})
+        self.assertEqual(location_page.context["form"].initial,{"name":"NEW1","code":"NEW1"})
+        self.client.post(reverse("category_create"),{"name":"Small Parts","code_prefix":"SMA"})
+        self.client.post(reverse("location_create"),{"name":"New Depot","code":"NEW1"})
+        response=self.client.post(reverse("import_revalidate",args=(batch.pk,)))
+        self.assertEqual(response.status_code,302)
+        row.refresh_from_db()
+        self.assertEqual(row.errors,[])
+        self.client.post(reverse("import_commit",args=(batch.pk,)))
+        product=Product.objects.get(organization=self.organization,name="Oil Filter")
+        self.assertEqual(StockBalance.objects.get(product=product).on_hand,Decimal("4.000"))
 
     def test_custom_column_mapping_rejects_missing_or_reused_source_headers(self):
         upload=SimpleUploadedFile("custom.csv",b"Item Desc,Product Group\nOil Filter,Filters\n",content_type="text/csv")

@@ -53,7 +53,7 @@ def _page_url(request, page, direction):
 @membership_required(WRITE_ROLES)
 @require_http_methods(["GET", "POST"])
 def category_create(request):
-    form = CategoryForm(request.POST or None)
+    form = CategoryForm(request.POST or None, initial={"name":request.GET.get("name","")[:100]} if request.method=="GET" else None)
     if request.method == "POST" and form.is_valid():
         category = form.save(commit=False)
         category.organization = request.membership.organization
@@ -144,7 +144,8 @@ def product_restore(request, product_id):
 @membership_required(WRITE_ROLES)
 @require_http_methods(["GET", "POST"])
 def location_create(request):
-    form = LocationForm(request.POST or None)
+    suggested_code=request.GET.get("code","")[:24] if request.method=="GET" else ""
+    form = LocationForm(request.POST or None, initial={"name":suggested_code,"code":suggested_code} if suggested_code else None)
     if request.method == "POST" and form.is_valid():
         location = form.save(commit=False)
         location.organization = request.membership.organization
