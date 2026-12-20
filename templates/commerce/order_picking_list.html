@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% load static %}
+{% block title %}Picking list · Order #{{ order.pk }} · TitanByte{% endblock %}
+{% block extra_head %}<link rel="stylesheet" href="{% static 'purchase_order_print.css' %}">{% endblock %}
+{% block content %}
+<article class="purchase-document">
+  <header class="document-header">
+    <div><p class="eyebrow">SALES ORDER · PICKING LIST</p><h1>Order #{{ order.pk }}</h1><p>{{ order.get_status_display }}</p></div>
+    <div class="document-actions"><button class="button" type="button" onclick="window.print()">Print / save as PDF</button><a class="button secondary" href="{% url 'order_detail' order.pk %}">Back to order</a></div>
+  </header>
+  <section class="document-meta" aria-label="Picking details">
+    <div><strong>Customer</strong><br>{{ order.customer.name }}</div>
+    <div><strong>Pick from</strong><br>{{ order.location.name }} ({{ order.location.code }})</div>
+    <div><strong>Order created</strong><br>{{ order.created_at|date:"j F Y, H:i" }}</div>
+    <div><strong>Picking list viewed</strong><br>{% now "j F Y, H:i" %}</div>
+  </section>
+  <h2>Items to pick</h2>
+  <div class="table-wrap"><table><thead><tr><th>Stock code</th><th>Product / saved order description</th><th>Ordered</th><th>Already dispatched</th><th>To pick now</th></tr></thead><tbody>
+    {% for line in picking_lines %}<tr><td>{{ line.product.primary_code }}</td><td>{{ line.description }}{% if line.product.name != line.description %}<br><small>Current catalogue name: {{ line.product.name }}</small>{% endif %}</td><td>{{ line.ordered }}</td><td>{{ line.fulfilled }}</td><td><strong>{{ line.to_pick }}</strong></td></tr>{% empty %}<tr><td colspan="5">No items are recorded on this order.</td></tr>{% endfor %}
+  </tbody></table></div>
+  <p class="document-note"><strong>Live picking list.</strong> The quantities reflect remaining order reservations when this page was generated. This list does not record a dispatch or change stock; submit the dispatch workflow to record picked quantities.</p>
+  <p>Order #{{ order.pk }} · {{ order.customer.name }} · {{ order.location.name }}</p>
+</article>
+{% endblock %}

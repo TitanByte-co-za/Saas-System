@@ -246,6 +246,50 @@ class CommerceWorkflowTests(TestCase):
         self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,Decimal("8.000"))
         self.assertEqual(order.stock_reservations.get().open_quantity,Decimal("3"))
 
+    def test_order_picking_list_is_tenant_scoped_live_and_read_only(self):
+        order=self.order(5)
+        line=order.lines.get()
+        line.description="Captured Filter Description"
+        line.save(update_fields=("description",))
+        self.product.name="Renamed catalogue item"
+        self.product.save(update_fields=("name","updated_at"))
+        self.client.force_login(self.user)
+        url=reverse("order_picking_list",args=(order.pk,))
+        movements_before=StockMovement.objects.count()
+        balances_before=StockBalance.objects.get(product=self.product,location=self.location).on_hand
+        initial=self.client.get(url)
+        self.assertEqual(initial.status_code,200)
+        self.assertIn("private",initial["Cache-Control"])
+        self.assertIn("no-store",initial["Cache-Control"])
+        self.assertContains(initial,"Captured Filter Description")
+        self.assertContains(initial,"Renamed catalogue item")
+        self.assertContains(initial,self.product.primary_code)
+        self.assertContains(initial,"5.000")
+        self.assertEqual(StockMovement.objects.count(),movements_before)
+        self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,balances_before)
+        self.assertEqual(order.stock_reservations.get().open_quantity,Decimal("5"))
+
+        dispatch_order(organization=self.org,actor=self.user,order=order,idempotency_key=uuid.uuid4(),quantities={line.pk:"2"})
+        partial=self.client.get(url)
+        self.assertEqual(partial.status_code,200)
+        self.assertContains(partial,"2.000")
+        self.assertContains(partial,"3.000")
+        movement_count=StockMovement.objects.count()
+        self.assertEqual(self.client.get(url).status_code,200)
+        self.assertEqual(StockMovement.objects.count(),movement_count)
+
+        cancel_order(organization=self.org,actor=self.user,order=order)
+        cancelled=self.client.get(url)
+        self.assertEqual(cancelled.status_code,200)
+        self.assertContains(cancelled,"Cancelled")
+        self.assertContains(cancelled,"0.000")
+
+        foreign=Organization.objects.create(name="Picking list other tenant")
+        foreign_user=User.objects.create_user(username="picking-list-foreign",password="test-pass-12345")
+        Membership.objects.create(user=foreign_user,organization=foreign,role=Membership.Role.OWNER)
+        self.client.force_login(foreign_user)
+        self.assertEqual(self.client.get(url).status_code,404)
+
     def test_final_dispatch_replay_and_adjustment_reservation_guard(self):
         order=self.order(); line=order.lines.get(); key=uuid.uuid4()
         dispatch_order(organization=self.org,actor=self.user,order=order,idempotency_key=key,quantities={line.pk:"5"})

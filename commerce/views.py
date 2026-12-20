@@ -234,6 +234,30 @@ def order_detail(request,order_id):
     reservations=StockReservation.objects.filter(sales_order=order).select_related("product")
     return render(request,"commerce/order_detail.html",{"order":order,"lines":lines,"reservations":reservations})
 
+@membership_required()
+@never_cache
+@require_GET
+def order_picking_list(request,order_id):
+    """Render a tenant-scoped, read-only live worksheet for warehouse picking."""
+    org=request.membership.organization
+    order=get_object_or_404(SalesOrder.objects.filter(organization=org).select_related("customer","location"),pk=order_id)
+    lines=list(order.lines.select_related("product").prefetch_related("product__codes").order_by("pk"))
+    reservations={item.product_id:item for item in StockReservation.objects.filter(
+        organization=org,sales_order=order,location=order.location).select_related("product")}
+    picking_lines=[]
+    for line in lines:
+        reservation=reservations.get(line.product_id)
+        picking_lines.append({
+            "product":line.product,
+            "description":line.description or line.product.name,
+            "ordered":line.quantity,
+            "fulfilled":reservation.quantity_fulfilled if reservation else Decimal("0"),
+            "to_pick":reservation.open_quantity if reservation else Decimal("0"),
+        })
+    response=render(request,"commerce/order_picking_list.html",{"order":order,"picking_lines":picking_lines})
+    response["Cache-Control"]="private, no-store"
+    return response
+
 @membership_required(STOCK_ROLES)
 @require_http_methods(["GET","POST"])
 def order_dispatch(request,order_id,line_id):
