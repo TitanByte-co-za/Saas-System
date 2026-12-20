@@ -80,8 +80,8 @@ Repository started with a README only. Product docs were inspected and are prese
 
 ## Not implemented / known blockers
 
-- Invoices, payments, tax/currency configuration, full commercial document snapshots/numbering, accounting reports, forecasts and scheduled alert delivery, subscriptions, integrations, supplier returns, QR/label generation, and advanced modules. Stocktaking is currently single-location; physical counts can be captured offline through a downloaded CSV worksheet, but there is no native offline-first app workflow. Customer returns cover physical goods and inspected restock only; they do not issue refunds, credits, or replacement sales.
-- Quote, purchase and sales entry support up to five distinct product lines. Reorder suggestions are rule-based snapshots, not forecasts or scheduled alerts. Purchase orders can be printed or saved as PDF from a browser; quote PDFs and automated customer/supplier communication are absent.
+- Invoices, payments, tax/currency configuration, full commercial document snapshots/numbering, accounting reports, forecasts and scheduled alert delivery, subscriptions, integrations, supplier returns, and advanced modules remain. Stocktaking is currently single-location; physical counts can be captured offline through a downloaded CSV worksheet, but there is no native offline-first app workflow. Customer returns cover physical goods and inspected restock only; they do not issue refunds, credits, or replacement sales.
+- Quote, purchase and sales entry support up to five distinct product lines. Reorder suggestions are rule-based snapshots, not forecasts or scheduled alerts. Quote and purchase documents and product label sheets use browser print/save-as-PDF; QR readability on customer printers still needs validation. Automated customer/supplier communication and server-generated PDF files are absent.
 - Import supports common headers and optional exact source-column mapping, requires categories and locations to exist, and supports at most 500 rows/5 MB. It is not a general-purpose migration or field-mapping engine.
 - SHA-LIA visual assets are not present; current styling is provisional.
 - Final stack, hosting, billing provider, prices, trial, tax rules, retention policy, and launch timing need owner/professional decisions.
@@ -91,7 +91,7 @@ Repository started with a README only. Product docs were inspected and are prese
 
 ## Exact next actions
 
-1. Validate camera scanning on supported mobile browsers; add QR/label generation or scheduled alert delivery only after proving customer value and a maintainable low-cost implementation. Offline count capture is available through bounded CSV worksheets; a native offline-first interface remains absent.
+1. Validate camera scanning on supported mobile browsers and QR label readability on representative printers. Offline count capture is available through bounded CSV worksheets; a native offline-first interface remains absent.
 2. Add verified email, account recovery, and safe supplier/customer communication only after provider configuration and privacy review.
 3. Add complete price/cost snapshots and commercial document numbering when currency and tax policies are decided; deepen reports to distinguish fulfilled sales demand from other stock issues.
 4. Expand database-enforced tenant consistency where supported, and race assisted approval against stock receipts/reservations under PostgreSQL.
