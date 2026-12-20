@@ -10,7 +10,7 @@ from accounts.services import STOCK_ROLES, membership_required
 from catalog.models import Product, ProductCode, StockLocation
 from .forms import StockTransactionForm
 from .models import StockBalance, StockMovement, Stocktake, StockTransaction
-from .services import StockError, apply_stock_transaction, stock_availability_queryset
+from .services import StockError, apply_stock_transaction, set_stock_count, stock_availability_queryset
 
 @membership_required()
 def movement_list(request):
@@ -54,7 +54,24 @@ def transaction_create(request):
         elif data["kind"] == "issue":
             changes = [(data["source_location"], -abs(quantity))]
         elif data["kind"] == "adjust":
-            changes = [(data["source_location"], quantity)]
+            if data.get("adjustment_mode")=="count":
+                location=data["source_location"]
+                current=StockBalance.objects.filter(organization=organization,product=data["product"],location=location).values_list("on_hand",flat=True).first() or Decimal("0.000")
+                try:
+                    record,created=set_stock_count(organization=organization,actor=request.user,
+                        product_id=data["product"].pk,location_id=location.pk,counted_quantity=quantity,
+                        expected_on_hand=current,reason=data["reason"],idempotency_key=data["idempotency_key"])
+                except (StockError,IntegrityError) as error:
+                    form.add_error(None,str(error))
+                else:
+                    if record is None:
+                        messages.info(request,"The physical count matches current stock. No ledger change was needed.")
+                    else:
+                        messages.success(request,"Stock transaction recorded." if created else "This stock request was already recorded; no duplicate was created.")
+                    return redirect("movement_list")
+                return render(request,"inventory/transaction_form.html",{"form":form})
+            else:
+                changes = [(data["source_location"], quantity)]
         else:
             changes = [(data["source_location"], -abs(quantity)), (data["destination_location"], abs(quantity))]
         try:

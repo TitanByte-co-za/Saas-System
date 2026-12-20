@@ -6,11 +6,12 @@ from .models import StocktakeLine
 
 class StockTransactionForm(forms.Form):
     kind = forms.ChoiceField(choices=(("receive", "Receive stock"), ("issue", "Issue stock"), ("adjust", "Adjustment"), ("transfer", "Transfer")))
+    adjustment_mode = forms.ChoiceField(choices=(("delta", "Record a change amount"), ("count", "Set actual on-hand quantity")), required=False, initial="delta", label="Adjustment method")
     scan_code = forms.CharField(max_length=64, required=False, label="Scan product code", help_text="Use a keyboard barcode scanner, camera, or type a primary or alternate stock code.", widget=forms.TextInput(attrs={"autofocus": True, "autocomplete": "off", "data-camera-scan": "fill"}))
     product = forms.ModelChoiceField(queryset=Product.objects.none(), required=False)
     source_location = forms.ModelChoiceField(queryset=StockLocation.objects.none(), label="Location")
     destination_location = forms.ModelChoiceField(queryset=StockLocation.objects.none(), required=False, label="Destination location")
-    quantity = forms.CharField(max_length=24, help_text="Use a positive quantity. For an adjustment, prefix a reduction with a minus sign.")
+    quantity = forms.CharField(max_length=24, help_text="Use positive quantities for receive, issue, and transfer. Delta adjustments accept signed changes; count adjustments take the actual non-negative on-hand quantity.")
     reason = forms.CharField(max_length=240)
     idempotency_key = forms.UUIDField(widget=forms.HiddenInput)
     def __init__(self, *args, organization, **kwargs):
@@ -26,13 +27,16 @@ class StockTransactionForm(forms.Form):
             value = Decimal(self.cleaned_data["quantity"])
         except (InvalidOperation, TypeError):
             raise forms.ValidationError("Enter a valid quantity.")
-        if not value.is_finite() or value == 0 or value.as_tuple().exponent < -3:
+        is_count=self.data.get("kind")=="adjust" and self.data.get("adjustment_mode","delta")=="count"
+        if not value.is_finite() or (value < 0 if is_count else value == 0) or value.as_tuple().exponent < -3:
             raise forms.ValidationError("Quantity must be non-zero with at most three decimal places.")
         if abs(value) > Decimal("999999999999999.999"):
             raise forms.ValidationError("Quantity is too large.")
         return value
     def clean(self):
         cleaned = super().clean()
+        if cleaned.get("adjustment_mode") == "count" and cleaned.get("kind") != "adjust":
+            self.add_error("adjustment_mode", "Set actual on-hand quantity is available only for adjustments.")
         if cleaned.get("quantity") is not None and cleaned["quantity"] < 0 and cleaned.get("kind") in ("receive", "issue", "transfer"):
             self.add_error("quantity", "Enter a positive quantity for receiving, issuing, or transferring stock.")
         scan_code = cleaned.get("scan_code", "").strip()

@@ -8,10 +8,11 @@
   {% if form.non_field_errors %}<div class="form-error" role="alert">{{ form.non_field_errors }}</div>{% endif %}
   {% for field in form %}
     {% if field.is_hidden %}{{ field }}{% else %}
-      <label for="{{ field.id_for_label }}">{{ field.label }}</label>{{ field }}
+      {% if field.name == 'adjustment_mode' %}<div data-adjustment-mode><label for="{{ field.id_for_label }}">{{ field.label }}</label>{{ field }}</div>
+      {% else %}<label for="{{ field.id_for_label }}"{% if field.name == 'quantity' %} data-quantity-label{% endif %}>{{ field.label }}</label>{{ field }}{% endif %}
       {% if field.name == 'scan_code' %}<button class="button secondary" type="button" data-camera-button>Use camera to scan</button><video data-camera-video playsinline muted hidden aria-label="Camera view for barcode scanning"></video><p class="muted" data-camera-status aria-live="polite"></p>{% endif %}
       {% if field.name == 'product' %}<section class="panel" data-stock-availability data-endpoint="{% url 'transaction_availability' %}" hidden aria-live="polite"><h2>Current stock at selected location</h2><p data-stock-availability-values></p><small>Live estimate only. Stock and reservations are checked again when you record this transaction.</small></section>{% endif %}
-      {% if field.help_text %}<small>{{ field.help_text }}</small>{% endif %}
+      {% if field.help_text %}<small{% if field.name == 'quantity' %} data-quantity-help{% endif %}>{{ field.help_text }}</small>{% endif %}
       {% for error in field.errors %}<span class="form-error">{{ error }}</span>{% endfor %}
     {% endif %}
   {% endfor %}
@@ -19,4 +20,5 @@
 </form></section>
 <script src="{% static 'camera_scanner.js' %}" defer></script>
 <script src="{% static 'availability_preview.js' %}" defer></script>
+<script src="{% static 'adjustment_mode.js' %}" defer></script>
 {% endblock %}

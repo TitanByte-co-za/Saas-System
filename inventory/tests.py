@@ -13,7 +13,7 @@ from accounts.models import Membership, Organization
 from catalog.models import Category, Product, ProductCode, StockLocation
 from catalog.services import create_product
 from .models import StockBalance, StockMovement, StockTransaction, StockReservation, ReorderRule, ReorderAlert, Stocktake, StocktakeLine
-from .services import IdempotencyConflict, InsufficientStock, StockError, apply_stock_transaction, reorder_recommendations
+from .services import IdempotencyConflict, InsufficientStock, StockError, apply_stock_transaction, reorder_recommendations, set_stock_count
 from .stocktakes import create_stocktake, record_stocktake_count, record_stocktake_counts, post_stocktake, restart_stocktake, cancel_stocktake
 from .stocktake_csv import WORKSHEET_COLUMNS, record_stocktake_csv_counts, stocktake_worksheet_csv
 
@@ -168,6 +168,58 @@ class InventoryTests(TestCase):
         })
         self.assertEqual(response.status_code,302)
         self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,Decimal("3.000"))
+
+    def test_adjustment_can_set_a_physical_count_with_locked_expected_balance(self):
+        self.apply("receive",changes=[(self.location,Decimal("10"))])
+        self.client.force_login(self.user)
+        payload={"kind":"adjust","adjustment_mode":"count","product":self.product.pk,
+            "source_location":self.location.pk,"quantity":"7","reason":"Physical recount",
+            "idempotency_key":str(uuid.uuid4())}
+        response=self.client.post(reverse("transaction_create"),payload)
+        self.assertEqual(response.status_code,302)
+        self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,Decimal("7.000"))
+        adjustment=StockMovement.objects.filter(product=self.product,location=self.location).latest("pk")
+        self.assertEqual(adjustment.quantity_delta,Decimal("-3.000"))
+        movement_count=StockMovement.objects.count()
+        response=self.client.post(reverse("transaction_create"),{**payload,"quantity":"7","idempotency_key":str(uuid.uuid4())})
+        self.assertEqual(response.status_code,302)
+        self.assertEqual(StockMovement.objects.count(),movement_count)
+
+    def test_physical_count_adjustment_cannot_reduce_stock_under_reservations(self):
+        from commerce.models import Party
+        from commerce.services import create_order
+        self.apply("receive",changes=[(self.location,Decimal("10"))])
+        customer=Party.objects.create(organization=self.organization,kind=Party.Kind.CUSTOMER,name="Count reservation")
+        create_order(organization=self.organization,actor=self.user,customer=customer,location=self.location,
+            lines=[(self.product.pk,"4","1.00")])
+        self.client.force_login(self.user)
+        response=self.client.post(reverse("transaction_create"),{
+            "kind":"adjust","adjustment_mode":"count","product":self.product.pk,
+            "source_location":self.location.pk,"quantity":"3","reason":"Count below reservation",
+            "idempotency_key":str(uuid.uuid4()),
+        })
+        self.assertEqual(response.status_code,200)
+        self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,Decimal("10.000"))
+        self.assertEqual(StockMovement.objects.filter(product=self.product).count(),1)
+
+    def test_physical_count_rechecks_observed_balance_before_writing(self):
+        self.apply("receive",changes=[(self.location,Decimal("5"))])
+        observed=StockBalance.objects.get(product=self.product,location=self.location).on_hand
+        self.apply("receive",changes=[(self.location,Decimal("1"))])
+        with self.assertRaisesMessage(StockError,"Stock changed after it was checked"):
+            set_stock_count(organization=self.organization,actor=self.user,product_id=self.product.pk,
+                location_id=self.location.pk,counted_quantity=Decimal("4"),expected_on_hand=observed,
+                reason="Stale count",idempotency_key=uuid.uuid4())
+        self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,Decimal("6.000"))
+
+    def test_noop_physical_count_still_rejects_a_balance_that_changed_after_observation(self):
+        self.apply("receive",changes=[(self.location,Decimal("5"))])
+        observed=StockBalance.objects.get(product=self.product,location=self.location).on_hand
+        self.apply("issue",changes=[(self.location,Decimal("-1"))])
+        with self.assertRaisesMessage(StockError,"Stock changed after this physical count was prepared"):
+            set_stock_count(organization=self.organization,actor=self.user,product_id=self.product.pk,
+                location_id=self.location.pk,counted_quantity=observed,expected_on_hand=observed,
+                reason="Stale no-op count",idempotency_key=uuid.uuid4())
 
     def test_scanner_input_resolves_primary_and_alternate_codes(self):
         from catalog.models import ProductCode

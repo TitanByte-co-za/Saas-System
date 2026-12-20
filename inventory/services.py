@@ -81,7 +81,7 @@ def apply_stock_transaction(*, organization, actor, product_id, kind, changes, r
                 if expected_balances is not None:
                     expected = expected_balances.get(location.pk)
                     if expected is not None and balance.on_hand != expected:
-                        raise StockError("Stock changed after the count began. Recount this stocktake before posting.")
+                        raise StockError("Stock changed after it was checked. Refresh and try again.")
                 next_amount = balance.on_hand + delta
                 if next_amount < 0:
                     raise InsufficientStock("Not enough stock at this location.")
@@ -109,6 +109,38 @@ def apply_stock_transaction(*, organization, actor, product_id, kind, changes, r
         if existing.request_fingerprint != fingerprint:
             raise IdempotencyConflict("This request key was already used for a different transaction.")
         return existing, False
+
+@transaction.atomic
+def set_stock_count(*, organization, actor, product_id, location_id, counted_quantity,
+                    expected_on_hand, reason, idempotency_key):
+    """Reconcile one physical count against an explicitly observed balance."""
+    roles=(Membership.Role.OWNER,Membership.Role.ADMIN,Membership.Role.MANAGER,Membership.Role.STAFF)
+    if not Membership.objects.filter(organization=organization,user=actor,is_active=True,role__in=roles).exists():
+        raise StockError("An active stock operator membership is required.")
+    product=Product.objects.filter(organization=organization,pk=product_id,is_archived=False).first()
+    location=StockLocation.objects.filter(organization=organization,pk=location_id,is_active=True).first()
+    if product is None or location is None:
+        raise StockError("Product or location is unavailable in this organization.")
+    if not reason.strip():
+        raise StockError("A reason is required for every stock transaction.")
+    try:
+        target=Decimal(counted_quantity)
+    except (InvalidOperation,TypeError,ValueError) as error:
+        raise StockError("Counted quantity is invalid.") from error
+    if not target.is_finite() or target<0 or target.as_tuple().exponent < -3 or target>MAX_STOCK_QUANTITY:
+        raise StockError("Counted quantity must be zero or greater with at most three decimal places.")
+    delta=target-expected_on_hand
+    if delta:
+        # Preserve transaction replay semantics by delegating non-zero requests
+        # before calculating a new delta from a possibly changed balance.
+        return apply_stock_transaction(organization=organization,actor=actor,product_id=product.pk,
+            kind=StockTransaction.Kind.ADJUST,changes=[(location,delta)],reason=reason,
+            idempotency_key=idempotency_key,expected_balances={location.pk:expected_on_hand})
+    balance,_=StockBalance.objects.get_or_create(organization=organization,product=product,location=location)
+    balance=StockBalance.objects.select_for_update().get(pk=balance.pk)
+    if balance.on_hand!=expected_on_hand:
+        raise StockError("Stock changed after this physical count was prepared. Refresh the count and try again.")
+    return None,False
 
 def reorder_recommendations(organization):
     """Return live, advisory stock replenishment suggestions for enabled rules.
