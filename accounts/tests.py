@@ -110,6 +110,35 @@ class MemberManagementTests(TestCase):
         self.user=User.objects.create_user(username="staff@example.test",email="staff@example.test",password="test-pass-12345")
         self.client.force_login(self.owner)
 
+    def test_owner_member_export_is_tenant_scoped_formula_safe_and_excludes_secrets(self):
+        import csv,io
+        self.user.first_name="=2+2"; self.user.save(update_fields=("first_name",))
+        Membership.objects.create(organization=self.org,user=self.user,role=Membership.Role.STAFF)
+        invitation=OrganizationInvitation.objects.create(organization=self.org,email="pending@example.test",
+            role=Membership.Role.MANAGER,token_hash=hashlib.sha256(b"private-token").hexdigest(),
+            invited_by=self.owner,expires_at=timezone.now()+timedelta(days=7))
+        other=Organization.objects.create(name="Private organization")
+        private=User.objects.create_user(username="private-member@example.test",email="private-member@example.test")
+        Membership.objects.create(organization=other,user=private,role=Membership.Role.OWNER)
+        self.assertContains(self.client.get(reverse("member_list")),reverse("member_data_export"))
+        response=self.client.get(reverse("member_data_export"))
+        self.assertTrue(response.streaming)
+        self.assertEqual(response["Cache-Control"],"private, no-store")
+        content=b"".join(response.streaming_content).decode("utf-8")
+        rows=list(csv.DictReader(io.StringIO(content)))
+        self.assertEqual(len(rows),3)
+        self.assertEqual({row["record_type"] for row in rows},{"membership","invitation"})
+        self.assertIn("'=2+2",content)
+        self.assertIn("pending@example.test",content)
+        self.assertNotIn("private-member@example.test",content)
+        self.assertNotIn(invitation.token_hash,content)
+        self.assertNotIn("private-token",content)
+
+    def test_staff_cannot_export_organization_member_access(self):
+        Membership.objects.filter(organization=self.org,user=self.owner).update(role=Membership.Role.STAFF)
+        response=self.client.get(reverse("member_data_export"))
+        self.assertRedirects(response,reverse("dashboard"))
+
     def test_owner_adds_existing_member_and_can_change_role(self):
         self.assertEqual(self.client.get(reverse("member_list")).status_code,200)
         response=self.client.post(reverse("member_list"),{"existing-email":self.user.email,"existing-role":Membership.Role.STAFF})

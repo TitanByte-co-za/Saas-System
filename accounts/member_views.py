@@ -7,7 +7,10 @@ from django.db.models import Q
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.utils import timezone
-from django.views.decorators.http import require_http_methods, require_POST
+from django.views.decorators.http import require_GET, require_http_methods, require_POST
+from django.http import StreamingHttpResponse
+from django.utils.text import get_valid_filename
+import csv
 from functools import wraps
 from .forms import InvitationAcceptanceForm, MemberAddForm
 from .models import Membership, OrganizationInvitation
@@ -74,6 +77,52 @@ def member_list(request):
     pending=OrganizationInvitation.objects.filter(organization=org,accepted_at__isnull=True,revoked_at__isnull=True,expires_at__gt=timezone.now()).order_by("-created_at")
     invite_url=request.session.pop("new_invitation_url",None)
     return render(request,"accounts/member_list.html",{"members":members,"form":form,"invitation_form":invitation_form,"invite_url":invite_url,"pending_invitations":pending})
+
+class _CsvEcho:
+    def write(self,value): return value
+
+def _member_csv_safe(value):
+    text=str(value if value is not None else "")
+    return "'"+text if text.lstrip().startswith(("=","+","-","@","\t","\r")) else text
+
+@membership_required(WRITE_ROLES)
+@require_GET
+def member_data_export(request):
+    """Export one organization's memberships and invite status without credentials/tokens."""
+    if not _may_manage(request):
+        return redirect("dashboard")
+    organization=request.membership.organization
+    memberships=Membership.objects.filter(organization=organization).select_related("user").order_by("pk").iterator(chunk_size=250)
+    invitations=OrganizationInvitation.objects.filter(organization=organization).select_related("invited_by").order_by("pk").iterator(chunk_size=250)
+    writer=csv.writer(_CsvEcho())
+    def rows():
+        yield writer.writerow(("record_type","username","email","first_name","last_name","role","is_active",
+            "created_at","invited_by_username","invitation_status","expires_at","accepted_at","revoked_at"))
+        for membership in memberships:
+            user=membership.user
+            values=("membership",user.username,user.email,user.first_name,user.last_name,membership.role,
+                membership.is_active,membership.created_at.isoformat(),"","","","","")
+            yield writer.writerow([_member_csv_safe(value) for value in values])
+        now=timezone.now()
+        for invitation in invitations:
+            if invitation.accepted_at:
+                status="accepted"
+            elif invitation.revoked_at:
+                status="revoked"
+            elif invitation.expires_at<=now:
+                status="expired"
+            else:
+                status="pending"
+            values=("invitation","",invitation.email,"","",invitation.role,"",invitation.created_at.isoformat(),
+                invitation.invited_by.username,status,invitation.expires_at.isoformat(),
+                invitation.accepted_at.isoformat() if invitation.accepted_at else "",
+                invitation.revoked_at.isoformat() if invitation.revoked_at else "")
+            yield writer.writerow([_member_csv_safe(value) for value in values])
+    response=StreamingHttpResponse(rows(),content_type="text/csv; charset=utf-8")
+    response["Content-Disposition"]=f'attachment; filename="{get_valid_filename(organization.slug)}-memberships.csv"'
+    response["X-Content-Type-Options"]="nosniff"
+    response["Cache-Control"]="private, no-store"
+    return response
 
 @membership_required(WRITE_ROLES)
 @require_POST

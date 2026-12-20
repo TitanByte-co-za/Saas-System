@@ -34,7 +34,10 @@ class ProductImportTests(TestCase):
             self.assertContains(response,reverse(name))
         for name in ("quote_export","order_export","purchase_order_export","sales_return_export"):
             self.assertContains(response,reverse(name))
+        self.assertContains(response,reverse("member_data_export"))
         self.assertContains(response,"Saved quote and sales-order amounts have no configured currency or tax meaning.")
+        Membership.objects.filter(organization=self.organization,user=self.user).update(role=Membership.Role.MANAGER)
+        self.assertNotContains(self.client.get(reverse("import_upload")),reverse("member_data_export"))
 
     def test_csv_preview_then_commit_imports_product_and_opening_stock_once(self):
         response = self.upload_csv("product_name,category,stock_code,alternate_codes,location_code,quantity,unit\nOil Filter,Filters,,FIL-8921|OL-4420,MAIN,12,each\n")
