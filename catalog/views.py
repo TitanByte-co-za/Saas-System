@@ -2,6 +2,7 @@ from django.contrib import messages
 from django.core.exceptions import ValidationError
 from django.core.paginator import Paginator
 from django.db import IntegrityError
+from django.db.models import Sum
 from django.http import Http404
 from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.cache import never_cache
@@ -37,6 +38,15 @@ def product_list(request):
     include_archived = request.GET.get("archived") == "1"
     query = request.GET.get("q", "")[:120]
     page = Paginator(search_products(organization=request.membership.organization, query=query, include_archived=include_archived), 50).get_page(request.GET.get("page"))
+    products=list(page.object_list)
+    stock_by_product={}
+    if products:
+        summaries=stock_availability_queryset(request.membership.organization).filter(
+            product_id__in=[product.pk for product in products]).values("product_id").annotate(
+                on_hand_total=Sum("on_hand"),reserved_total=Sum("reserved"),available_total=Sum("available"))
+        stock_by_product={item["product_id"]:item for item in summaries}
+    for product in products:
+        product.stock_summary=stock_by_product.get(product.pk)
     return render(request, "catalog/product_list.html", {"products": page, "page_obj": page, "previous_url": _page_url(request, page, "previous"), "next_url": _page_url(request, page, "next"), "query": query, "include_archived": include_archived, "can_edit": request.membership.role in WRITE_ROLES})
 
 @membership_required()

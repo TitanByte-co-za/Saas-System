@@ -87,6 +87,33 @@ class CatalogTests(TestCase):
         Membership.objects.filter(organization=self.organization,user=self.user).update(role=Membership.Role.READ_ONLY)
         self.assertNotContains(self.client.get(reverse("product_search")),"Record stock")
 
+    def test_product_list_summarizes_recorded_stock_across_locations_and_marks_missing_balances(self):
+        from commerce.models import Party
+        from commerce.services import create_order
+        from inventory.services import apply_stock_transaction
+        stocked=create_product(organization=self.organization,actor=self.user,category=self.category,
+            name="Multi-location part",existing_code="MULTI-01")
+        empty=create_product(organization=self.organization,actor=self.user,category=self.category,
+            name="Not yet stocked",existing_code="EMPTY-01")
+        main=StockLocation.objects.create(organization=self.organization,name="Main",code="MAIN")
+        branch=StockLocation.objects.create(organization=self.organization,name="Branch",code="BRANCH")
+        apply_stock_transaction(organization=self.organization,actor=self.user,product_id=stocked.pk,kind="receive",
+            changes=[(main,Decimal("7"))],reason="Opening stock",idempotency_key=uuid.uuid4())
+        apply_stock_transaction(organization=self.organization,actor=self.user,product_id=stocked.pk,kind="receive",
+            changes=[(branch,Decimal("4"))],reason="Opening stock",idempotency_key=uuid.uuid4())
+        customer=Party.objects.create(organization=self.organization,kind=Party.Kind.CUSTOMER,name="List customer")
+        create_order(organization=self.organization,actor=self.user,customer=customer,location=main,
+            lines=[(stocked.pk,"3","1.00")])
+        self.client.force_login(self.user)
+        response=self.client.get(reverse("product_list"))
+        self.assertEqual(response.status_code,200)
+        self.assertContains(response,"11.000 on hand")
+        self.assertContains(response,"3.000 reserved")
+        self.assertContains(response,"8.000 available")
+        self.assertContains(response,"Total at recorded locations")
+        self.assertContains(response,"No balance records")
+        self.assertContains(response,"Not yet stocked")
+
     def test_product_label_selection_and_render_are_tenant_scoped_and_read_only(self):
         from inventory.models import StockBalance, StockTransaction
         import segno
