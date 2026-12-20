@@ -6,7 +6,7 @@ from .models import StocktakeLine
 
 class StockTransactionForm(forms.Form):
     kind = forms.ChoiceField(choices=(("receive", "Receive stock"), ("issue", "Issue stock"), ("adjust", "Adjustment"), ("transfer", "Transfer")))
-    scan_code = forms.CharField(max_length=64, required=False, label="Scan product code", help_text="Use a keyboard barcode scanner or type a primary or alternate stock code.", widget=forms.TextInput(attrs={"autofocus": True, "autocomplete": "off"}))
+    scan_code = forms.CharField(max_length=64, required=False, label="Scan product code", help_text="Use a keyboard barcode scanner, camera, or type a primary or alternate stock code.", widget=forms.TextInput(attrs={"autofocus": True, "autocomplete": "off", "data-camera-scan": "fill"}))
     product = forms.ModelChoiceField(queryset=Product.objects.none(), required=False)
     source_location = forms.ModelChoiceField(queryset=StockLocation.objects.none(), label="Location")
     destination_location = forms.ModelChoiceField(queryset=StockLocation.objects.none(), required=False, label="Destination location")

@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% load static %}
 {% block title %}Stocktake #{{ stocktake.pk }} · StockSystem{% endblock %}
 {% block content %}
 <header class="page-heading">
@@ -18,8 +19,11 @@
     {% csrf_token %}
     <input type="hidden" name="action" value="scan_lookup">
     <label for="stocktake-scan">Scan product code</label>
-    <input id="stocktake-scan" name="scan_code" type="text" maxlength="64" autocomplete="off"{% if not focus_line_id %} autofocus{% endif %}>
+    <input id="stocktake-scan" name="scan_code" type="text" maxlength="64" autocomplete="off" data-camera-scan="lookup"{% if not focus_line_id %} autofocus{% endif %}>
     <button class="button secondary" type="submit">Find product</button>
+    <button class="button secondary" type="button" data-camera-button>Use camera to scan</button>
+    <video data-camera-video playsinline muted hidden aria-label="Camera view for barcode scanning"></video>
+    <p class="muted" data-camera-status aria-live="polite"></p>
   </form>
 </section>
 {% endif %}
@@ -71,4 +75,5 @@
   <form method="post">{% csrf_token %}<input type="hidden" name="action" value="cancel"><button class="button secondary">Cancel stocktake</button></form>
 </section>
 {% endif %}
+{% if stocktake.status == 'open' and can_count %}<script src="{% static 'camera_scanner.js' %}" defer></script>{% endif %}
 {% endblock %}
