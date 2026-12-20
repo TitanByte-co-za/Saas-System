@@ -41,6 +41,7 @@
     }
   };
 
+  if (scan?.value.trim() && product.value) product.value = "";
   const schedule = () => {
     window.clearTimeout(timer);
     timer = window.setTimeout(refresh, 200);
