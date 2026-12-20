@@ -435,6 +435,99 @@ class CommerceWorkflowTests(TestCase):
         self.client.force_login(foreign_user)
         self.assertEqual(self.client.get(url).status_code,404)
 
+    def test_repeat_order_prefills_for_review_and_only_reserves_on_valid_submit(self):
+        second=create_product(organization=self.org,actor=self.user,category=self.product.category,
+            name="Repeat order second item",existing_code="REPEAT-2")
+        apply_stock_transaction(organization=self.org,actor=self.user,product_id=second.pk,kind="receive",
+            changes=[(self.location,Decimal("6"))],reason="Opening",idempotency_key=uuid.uuid4())
+        source=create_order(organization=self.org,actor=self.user,customer=self.customer,location=self.location,
+            lines=[(self.product.pk,"2","4.25"),(second.pk,"1","8.50")])
+        self.client.force_login(self.user)
+        url=reverse("order_create")
+        response=self.client.get(url,{"copy_from":source.pk})
+        self.assertEqual(response.status_code,200)
+        self.assertContains(response,f"Prefilled from order #{source.pk}")
+        initial=response.context["form"].initial
+        self.assertEqual(initial["customer"],self.customer.pk)
+        self.assertEqual(initial["location"],self.location.pk)
+        self.assertEqual(initial["product"],self.product.pk)
+        self.assertEqual(initial["quantity"],"2.000")
+        self.assertEqual(initial["unit_price"],"4.25")
+        self.assertEqual(initial["product_2"],second.pk)
+        self.assertEqual(SalesOrder.objects.filter(organization=self.org).count(),1)
+        self.assertEqual(StockReservation.objects.filter(organization=self.org).count(),2)
+
+        copied={"copy_from":str(source.pk),"customer":str(self.customer.pk),"location":str(self.location.pk),
+            "product":str(self.product.pk),"quantity":"9","unit_price":"4.25",
+            "product_2":str(second.pk),"quantity_2":"1","unit_price_2":"8.50"}
+        insufficient=self.client.post(url,copied)
+        self.assertEqual(insufficient.status_code,200)
+        self.assertTrue(insufficient.context["form"].non_field_errors())
+        self.assertEqual(SalesOrder.objects.filter(organization=self.org).count(),1)
+        self.assertEqual(StockReservation.objects.filter(organization=self.org).count(),2)
+        self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,Decimal("10.000"))
+
+        copied["quantity"]="1"
+        created=self.client.post(url,copied)
+        self.assertEqual(created.status_code,302)
+        repeat=SalesOrder.objects.filter(organization=self.org).exclude(pk=source.pk).get()
+        self.assertEqual(repeat.customer_id,self.customer.pk)
+        self.assertEqual(repeat.location_id,self.location.pk)
+        self.assertEqual(repeat.lines.count(),2)
+        self.assertEqual(repeat.lines.get(product=self.product).quantity,Decimal("1.000"))
+        self.assertEqual(repeat.lines.get(product=self.product).unit_price,Decimal("4.25"))
+        self.assertEqual(StockReservation.objects.filter(organization=self.org).count(),4)
+
+        foreign=Organization.objects.create(name="Foreign repeat order workspace")
+        foreign_user=User.objects.create_user(username="foreign-repeat-order",password="test-pass-12345")
+        Membership.objects.create(user=foreign_user,organization=foreign,role=Membership.Role.OWNER)
+        self.client.force_login(foreign_user)
+        self.assertEqual(self.client.get(url,{"copy_from":source.pk}).status_code,404)
+
+    def test_repeat_order_does_not_silently_omit_archived_source_items(self):
+        source=self.order(2)
+        self.product.is_archived=True
+        self.product.save(update_fields=("is_archived","updated_at"))
+        self.client.force_login(self.user)
+        response=self.client.get(reverse("order_create"),{"copy_from":source.pk})
+        self.assertEqual(response.status_code,200)
+        self.assertContains(response,"No lines were silently omitted")
+        self.assertNotIn("product",response.context["form"].initial)
+        self.assertEqual(SalesOrder.objects.filter(organization=self.org).count(),1)
+
+    def test_repeat_order_refuses_sources_with_inactive_customer_or_location(self):
+        source=self.order(2)
+        self.client.force_login(self.user)
+        url=reverse("order_create")
+        Party.objects.filter(pk=self.customer.pk).update(is_archived=True)
+        archived_customer=self.client.get(url,{"copy_from":source.pk})
+        self.assertContains(archived_customer,"No lines were silently omitted")
+        self.assertFalse(archived_customer.context["form"].initial)
+        Party.objects.filter(pk=self.customer.pk).update(is_archived=False)
+        StockLocation.objects.filter(pk=self.location.pk).update(is_active=False)
+        inactive_location=self.client.get(url,{"copy_from":source.pk})
+        self.assertContains(inactive_location,"No lines were silently omitted")
+        self.assertFalse(inactive_location.context["form"].initial)
+        self.assertEqual(SalesOrder.objects.filter(organization=self.org).count(),1)
+
+    def test_repeat_order_refuses_more_than_five_lines_without_truncating(self):
+        products=[self.product]
+        for index in range(5):
+            product=create_product(organization=self.org,actor=self.user,category=self.product.category,
+                name=f"Repeat limit item {index}",existing_code=f"RPT-LIMIT-{index}")
+            apply_stock_transaction(organization=self.org,actor=self.user,product_id=product.pk,kind="receive",
+                changes=[(self.location,Decimal("2"))],reason="Opening",idempotency_key=uuid.uuid4())
+            products.append(product)
+        source=create_order(organization=self.org,actor=self.user,customer=self.customer,location=self.location,
+            lines=[(product.pk,"1","1.00") for product in products])
+        self.client.force_login(self.user)
+        response=self.client.get(reverse("order_create"),{"copy_from":source.pk})
+        self.assertEqual(response.status_code,200)
+        self.assertContains(response,"more than five lines")
+        self.assertFalse(response.context["form"].initial)
+        self.assertEqual(source.lines.count(),6)
+        self.assertEqual(SalesOrder.objects.filter(organization=self.org).count(),1)
+
     def test_final_dispatch_replay_and_adjustment_reservation_guard(self):
         order=self.order(); line=order.lines.get(); key=uuid.uuid4()
         dispatch_order(organization=self.org,actor=self.user,order=order,idempotency_key=key,quantities={line.pk:"5"})

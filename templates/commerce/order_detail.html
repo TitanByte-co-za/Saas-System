@@ -8,6 +8,7 @@
     <a href="{% url 'sales_return_create' %}?order={{ order.pk }}">Record return</a>
     <a class="button secondary" href="{% url 'order_confirmation' order.pk %}">Print order confirmation</a>
     <a class="button secondary" href="{% url 'order_picking_list' order.pk %}">Print picking list</a>
+    {% if active_membership.role == 'owner' or active_membership.role == 'admin' or active_membership.role == 'manager' %}<a class="button secondary" href="{% url 'order_create' %}?copy_from={{ order.pk }}">Create repeat order</a>{% endif %}
     {% if order.status == 'open' %}<a class="button" href="{% url 'order_dispatch_bulk' order.pk %}">Dispatch items</a><form method="post" action="{% url 'order_cancel' order.pk %}">{% csrf_token %}<button class="link-button" type="submit">Cancel order</button></form>{% endif %}
   </div>
 </header>

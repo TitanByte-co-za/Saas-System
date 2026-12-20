@@ -218,13 +218,35 @@ def order_list(request):
 @membership_required(WRITE_ROLES)
 @require_http_methods(["GET","POST"])
 def order_create(request):
-    org=request.membership.organization; form=SalesOrderForm(request.POST or None,organization=org)
+    org=request.membership.organization
+    source_id=request.POST.get("copy_from") if request.method=="POST" else request.GET.get("copy_from")
+    copy_source=get_object_or_404(SalesOrder.objects.filter(organization=org).select_related("customer","location"),pk=source_id) if source_id else None
+    initial={}
+    copy_warning=""
+    if copy_source:
+        source_lines=list(copy_source.lines.select_related("product").order_by("pk"))
+        unavailable=(len(source_lines)<1 or len(source_lines)>5 or copy_source.customer.is_archived or
+            not copy_source.location.is_active or any(line.product.is_archived for line in source_lines))
+        if unavailable:
+            copy_warning=(f"Order #{copy_source.pk} cannot be copied automatically because it has no lines, more than five lines, "
+                "or an archived customer, location, or product. No lines were silently omitted; start a regular order and choose active records.")
+        else:
+            copy_warning=(f"Prefilled from order #{copy_source.pk}. Review the customer, location, quantities and prior entered prices before creating this new order. "
+                "Currency and tax are not configured.")
+            if request.method=="GET":
+                initial={"customer":copy_source.customer_id,"location":copy_source.location_id}
+                for index,line in enumerate(source_lines,1):
+                    suffix="" if index==1 else f"_{index}"
+                    initial[f"product{suffix}"]=line.product_id
+                    initial[f"quantity{suffix}"]=format(line.quantity,"f")
+                    initial[f"unit_price{suffix}"]=format(line.unit_price,"f")
+    form=SalesOrderForm(request.POST or None,organization=org,initial=initial)
     if request.method=="POST" and form.is_valid():
         d=form.cleaned_data
         try: order=create_order(organization=org,actor=request.user,customer=d["customer"],location=d["location"],lines=d["lines"])
         except (CommerceError,StockError) as exc: form.add_error(None,str(exc))
         else: messages.success(request,"Order created and available stock reserved."); return redirect("order_detail",order_id=order.pk)
-    return render(request,"commerce/order_form.html",{"form":form})
+    return render(request,"commerce/order_form.html",{"form":form,"copy_source":copy_source,"copy_warning":copy_warning})
 
 @membership_required()
 def order_detail(request,order_id):
