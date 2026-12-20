@@ -27,6 +27,13 @@ class ProductImportTests(TestCase):
         upload = SimpleUploadedFile(filename, text.encode("utf-8"), content_type="text/csv")
         return self.client.post(reverse("import_upload"), {"file": upload})
 
+    def test_data_portability_page_links_available_tenant_exports_and_states_gaps(self):
+        response=self.client.get(reverse("import_upload"))
+        self.assertEqual(response.status_code,200)
+        for name in ("export_products","movement_export","customer_export","supplier_export","operations_report_export"):
+            self.assertContains(response,reverse(name))
+        self.assertContains(response,"Quotes, orders, purchase documents and account credentials do not currently have bulk CSV exports.")
+
     def test_csv_preview_then_commit_imports_product_and_opening_stock_once(self):
         response = self.upload_csv("product_name,category,stock_code,alternate_codes,location_code,quantity,unit\nOil Filter,Filters,,FIL-8921|OL-4420,MAIN,12,each\n")
         self.assertEqual(response.status_code, 302)
