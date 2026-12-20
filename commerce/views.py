@@ -240,9 +240,8 @@ def purchase_order_create(request):
     token=(request.POST.get("suggestion_token") if request.method=="POST" else request.GET.get("suggestion")) or ""
     initial={"suggestion_token":token} if token else {}
     if token and request.method=="GET":
-        from .services import load_reorder_suggestion
+        from .services import load_reorder_suggestions
         try:
-            from .services import load_reorder_suggestions
             snapshots=load_reorder_suggestions(token,org)
         except CommerceError as exc:
             messages.warning(request,str(exc))
