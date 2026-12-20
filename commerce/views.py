@@ -468,7 +468,13 @@ def purchase_order_document(request,order_id):
     organization=request.membership.organization
     order=get_object_or_404(PurchaseOrder.objects.filter(organization=organization).select_related("organization","supplier","location","created_by")
         .prefetch_related("lines__product__codes"),pk=order_id)
-    response=render(request,"commerce/purchase_order_document.html",{"order":order,"lines":order.lines.all()})
+    lines=list(order.lines.select_related("product").order_by("pk"))
+    from .models import SupplierProductCode
+    supplier_codes=dict(SupplierProductCode.objects.filter(organization=organization,supplier_id=order.supplier_id,
+        product_id__in=[line.product_id for line in lines]).values_list("product_id","code"))
+    for line in lines:
+        line.supplier_code=supplier_codes.get(line.product_id,"")
+    response=render(request,"commerce/purchase_order_document.html",{"order":order,"lines":lines})
     response["Cache-Control"]="private, no-store"
     response["X-Content-Type-Options"]="nosniff"
     return response

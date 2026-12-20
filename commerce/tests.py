@@ -720,8 +720,12 @@ class CommerceWorkflowTests(TestCase):
         self.assertEqual(line.__class__.objects.get(pk=line.pk).quantity_received,Decimal("2"))
 
     def test_purchase_order_print_document_is_tenant_scoped_and_states_missing_pricing(self):
+        from .models import SupplierProductCode
         po=create_purchase_order(organization=self.org,actor=self.user,supplier=self.supplier,location=self.location,
             lines=[(self.product.pk,"4")])
+        other_supplier=Party.objects.create(organization=self.org,kind=Party.Kind.SUPPLIER,name="Other supplier")
+        SupplierProductCode.objects.create(organization=self.org,supplier=self.supplier,product=self.product,code="SUPPLIER-4")
+        SupplierProductCode.objects.create(organization=self.org,supplier=other_supplier,product=self.product,code="OTHER-4")
         line=po.lines.get()
         line.description="Supplier filter reference"
         line.save(update_fields=("description",))
@@ -734,6 +738,8 @@ class CommerceWorkflowTests(TestCase):
         self.assertContains(response,self.org.name)
         self.assertContains(response,"Supplier filter reference")
         self.assertContains(response,self.product.primary_code)
+        self.assertContains(response,"SUPPLIER-4")
+        self.assertNotContains(response,"OTHER-4")
         self.assertContains(response,"each")
         self.assertContains(response,"Pricing is not included")
         self.assertContains(response,"Print / save as PDF")

@@ -16,8 +16,8 @@
     <div><strong>Reference</strong><br>TitanByte purchase order #{{ order.pk }}</div>
   </section>
   <h2>Requested items</h2>
-  <div class="table-wrap"><table><thead><tr><th>Stock code</th><th>Product</th><th>Quantity</th><th>Received</th></tr></thead><tbody>
-    {% for line in lines %}<tr><td>{{ line.product.primary_code }}</td><td>{{ line.description|default:line.product.name }}<br><small>Unit: {{ line.product.unit }}</small></td><td>{{ line.quantity }}</td><td>{{ line.quantity_received }}</td></tr>{% empty %}<tr><td colspan="4">No items recorded.</td></tr>{% endfor %}
+  <div class="table-wrap"><table><thead><tr><th>Stock code</th><th>Supplier's item code</th><th>Product</th><th>Quantity</th><th>Received</th></tr></thead><tbody>
+    {% for line in lines %}<tr><td>{{ line.product.primary_code }}</td><td>{{ line.supplier_code|default:"—" }}</td><td>{{ line.description|default:line.product.name }}<br><small>Unit: {{ line.product.unit }}</small></td><td>{{ line.quantity }}</td><td>{{ line.quantity_received }}</td></tr>{% empty %}<tr><td colspan="5">No items recorded.</td></tr>{% endfor %}
   </tbody></table></div>
   <p class="document-note"><strong>Pricing is not included.</strong> TitanByte StockSystem has no configured purchase pricing, currency or tax information. Confirm commercial terms directly with the supplier before ordering.</p>
   <p>Generated from TitanByte StockSystem. This document does not send an order or change its status.</p>
