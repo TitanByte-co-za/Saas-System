@@ -56,7 +56,10 @@ def update_product(*, organization, actor, product, category, name, alternate_co
 
 def search_products(*, organization, query, include_archived=False):
     from django.db.models import Q
+    from commerce.models import Party, SupplierProductCode
     qs = Product.objects.filter(organization=organization, is_archived=include_archived).select_related("category").prefetch_related("codes")
     query = query.strip()[:120]
     code_query = "".join(query.split()).upper()
-    return qs.filter(Q(name__icontains=query) | Q(codes__code__iexact=code_query)).distinct() if query else qs
+    supplier_matches=SupplierProductCode.objects.filter(organization=organization,supplier__organization=organization,
+        supplier__kind=Party.Kind.SUPPLIER,product__organization=organization,code=code_query).values("product_id") if code_query else ()
+    return qs.filter(Q(name__icontains=query) | Q(codes__code__iexact=code_query) | Q(pk__in=supplier_matches)).distinct() if query else qs

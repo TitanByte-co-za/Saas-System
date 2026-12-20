@@ -63,10 +63,13 @@ class CatalogTests(TestCase):
         self.assertNotContains(response, "Private Part")
 
     def test_workspace_product_search_resolves_alias_and_shows_tenant_location_availability(self):
+        from commerce.models import Party, SupplierProductCode
         from inventory.models import StockBalance
         from inventory.services import apply_stock_transaction
         product=create_product(organization=self.organization,actor=self.user,category=self.category,name="Oil Filter",
             existing_code="SEARCH01",alternate_codes=["SUP-SEARCH-1"])
+        supplier=Party.objects.create(organization=self.organization,kind=Party.Kind.SUPPLIER,name="Local supplier")
+        SupplierProductCode.objects.create(organization=self.organization,supplier=supplier,product=product,code="VENDOR-SEARCH-1")
         location=StockLocation.objects.create(organization=self.organization,name="Main",code="MAIN")
         apply_stock_transaction(organization=self.organization,actor=self.user,product_id=product.pk,kind="receive",
             changes=[(location,Decimal("7"))],reason="Opening stock",idempotency_key=uuid.uuid4())
@@ -75,6 +78,9 @@ class CatalogTests(TestCase):
         Membership.objects.create(user=other_user,organization=other,role=Membership.Role.OWNER)
         other_category=Category.objects.create(organization=other,name="Filters",code_prefix="BET")
         create_product(organization=other,actor=other_user,category=other_category,name="Private Oil Filter",existing_code="SEARCH01")
+        foreign_supplier=Party.objects.create(organization=other,kind=Party.Kind.SUPPLIER,name="Foreign supplier")
+        foreign_product=create_product(organization=other,actor=other_user,category=other_category,name="Private vendor item",existing_code="PRIVATE-VENDOR")
+        SupplierProductCode.objects.create(organization=other,supplier=foreign_supplier,product=foreign_product,code="VENDOR-SEARCH-1")
         self.client.force_login(self.user)
         response=self.client.get(reverse("product_search"),{"q":"SUP-SEARCH-1"})
         self.assertEqual(response.status_code,200)
@@ -83,6 +89,14 @@ class CatalogTests(TestCase):
         self.assertContains(response,"SUP-SEARCH-1")
         self.assertContains(response,"7.000 on hand, 0.000 reserved, 7.000 available")
         self.assertNotContains(response,"Private Oil Filter")
+        supplier_response=self.client.get(reverse("product_search"),{"q":"vendor-search-1"})
+        self.assertContains(supplier_response,"Oil Filter")
+        self.assertContains(supplier_response,"Local supplier")
+        self.assertContains(supplier_response,"VENDOR-SEARCH-1")
+        self.assertNotContains(supplier_response,"Private vendor item")
+        catalogue_response=self.client.get(reverse("product_list"),{"q":"VENDOR-SEARCH-1"})
+        self.assertContains(catalogue_response,"Oil Filter")
+        self.assertContains(catalogue_response,"Local supplier")
         self.assertContains(response,reverse("product_search"))
         Membership.objects.filter(organization=self.organization,user=self.user).update(role=Membership.Role.READ_ONLY)
         self.assertNotContains(self.client.get(reverse("product_search")),"Record stock")
