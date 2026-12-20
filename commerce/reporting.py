@@ -4,13 +4,14 @@ import csv
 import io
 from itertools import chain
 
-from django.db.models import Count, Sum, F, DecimalField, ExpressionWrapper, Value
+from django.db.models import Count, Sum, F, DecimalField, ExpressionWrapper, Value, OuterRef, Subquery
 from django.db.models import Prefetch
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 
 from .models import DispatchLine, DispatchRequest, GoodsReceipt, Party, PurchaseOrder, PurchaseOrderLine, Quote, QuoteLine, SalesOrder, SalesOrderLine, SalesReturn, SalesReturnLine
-from inventory.models import StockMovement
+from catalog.models import Product
+from inventory.models import StockBalance, StockMovement
 from inventory.services import reorder_recommendations, stock_availability_queryset
 from catalog.models import StockLocation
 
@@ -46,6 +47,9 @@ def operational_report(organization, days=30):
         order_count += row["order_count"]
         order_totals[row["status"]] = row["order_value"]
 
+    no_issue_stock=no_issue_stock_products(organization,since)
+    no_issue_stock_count=no_issue_stock.count()
+
     quote_status = list(Quote.objects.filter(
         organization=organization, created_at__gte=since,
     ).values("status").annotate(count=Count("pk")).order_by("status"))
@@ -68,6 +72,8 @@ def operational_report(organization, days=30):
         "approved_po_count": approved_pos.count(),
         "approved_inbound_quantity": inbound_quantity,
         "receipt_count": GoodsReceipt.objects.filter(organization=organization, created_at__gte=since).count(),
+        "no_issue_stock_products": list(no_issue_stock[:100]),
+        "no_issue_stock_count": no_issue_stock_count,
     }
 
 
@@ -103,7 +109,25 @@ def operational_report_csv(organization, days=30):
         row("Location stock", item["location"].name, "available", item["available"])
     for item in report["movement_summary"]:
         row("Stock movement", item["kind_display"], "entries", item["entries"], "net_quantity", item["net_quantity"])
+    row("Stock attention", "Products with positive on-hand and no recorded issue in selected period", report["no_issue_stock_count"])
+    for product in no_issue_stock_products(organization,report["since"]).iterator(chunk_size=300):
+        row("No recorded issue",product.primary_code,product.name,product.on_hand_total,
+            product.last_issue_at.isoformat() if product.last_issue_at else "No issue recorded")
     return output.getvalue()
+
+
+def no_issue_stock_products(organization,since):
+    """Active products with positive recorded on-hand and no issue in this window."""
+    totals=StockBalance.objects.filter(organization=organization,product_id=OuterRef("pk")).order_by().values("product_id").annotate(
+        total=Sum("on_hand")).values("total")[:1]
+    recent_issues=StockMovement.objects.filter(organization=organization,kind=StockMovement.Kind.ISSUE,
+        created_at__gte=since).values("product_id")
+    last_issue=StockMovement.objects.filter(organization=organization,kind=StockMovement.Kind.ISSUE,
+        product_id=OuterRef("pk")).order_by("-created_at","-pk").values("created_at")[:1]
+    return Product.objects.filter(organization=organization,is_archived=False).annotate(
+        on_hand_total=Subquery(totals),last_issue_at=Subquery(last_issue)).filter(
+            on_hand_total__gt=0).exclude(pk__in=recent_issues).select_related("category").prefetch_related(
+                "codes").order_by(F("last_issue_at").asc(nulls_first=True),"name","pk")
 
 
 def party_directory_csv(organization, kind):

@@ -502,6 +502,29 @@ class CommerceWorkflowTests(TestCase):
         self.assertEqual(self.client.get(reverse("operations_report"),{"days":"999"}).context["days"],30)
         self.assertEqual(self.client.get(reverse("operations_report"),{"days":"abc"}).context["days"],30)
 
+    def test_operations_report_flags_positive_stock_with_no_issue_in_window(self):
+        product=create_product(organization=self.org,actor=self.user,category=self.product.category,
+            name="Recently issued item",existing_code="ISSUED-1")
+        apply_stock_transaction(organization=self.org,actor=self.user,product_id=product.pk,kind="receive",
+            changes=[(self.location,Decimal("4"))],reason="Opening",idempotency_key=uuid.uuid4())
+        apply_stock_transaction(organization=self.org,actor=self.user,product_id=product.pk,kind="issue",
+            changes=[(self.location,Decimal("-1"))],reason="Manual issue",idempotency_key=uuid.uuid4())
+        report=operational_report(self.org,30)
+        candidates={item.name:item for item in report["no_issue_stock_products"]}
+        self.assertEqual(report["no_issue_stock_count"],1)
+        self.assertIn(self.product.name,candidates)
+        self.assertNotIn(product.name,candidates)
+        self.assertEqual(candidates[self.product.name].on_hand_total,Decimal("10.000"))
+        self.assertIsNone(candidates[self.product.name].last_issue_at)
+        self.client.force_login(self.user)
+        response=self.client.get(reverse("operations_report"),{"days":"30"})
+        self.assertContains(response,"Products with no recorded issue")
+        self.assertContains(response,"No issue recorded")
+        self.assertNotContains(response,"Recently issued item")
+        csv_response=self.client.get(reverse("operations_report_export"),{"days":"30"})
+        self.assertIn("No recorded issue,",csv_response.content.decode("utf-8"))
+        self.assertIn(self.product.primary_code,csv_response.content.decode("utf-8"))
+
     def test_operations_report_csv_is_tenant_scoped_and_formula_safe(self):
         StockLocation.objects.create(organization=self.org,name='=HYPERLINK("https://bad")',code="FORMULA")
         apply_stock_transaction(organization=self.org,actor=self.user,product_id=self.product.pk,kind="issue",changes=[(self.location,Decimal("-2"))],reason="Sale",idempotency_key=uuid.uuid4())
