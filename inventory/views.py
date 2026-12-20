@@ -3,7 +3,7 @@ from django.core.paginator import Paginator
 from django.db import IntegrityError
 from django.db.models import Max
 from django.shortcuts import get_object_or_404, redirect, render
-from django.views.decorators.http import require_http_methods
+from django.views.decorators.http import require_http_methods, require_POST
 from accounts.services import STOCK_ROLES, membership_required
 from catalog.models import ProductCode
 from .forms import StockTransactionForm
@@ -61,11 +61,13 @@ def transaction_create(request):
 def reorder_list(request):
     from django.core import signing
     from .models import ReorderRule
-    from .services import reorder_recommendations
+    from .alerts import reconcile_reorder_alerts
     organization = request.membership.organization
     rules = ReorderRule.objects.filter(organization=organization).select_related("product", "location")
-    recommendations = reorder_recommendations(organization)
+    alerts, recommendations = reconcile_reorder_alerts(organization)
+    alerts_by_rule = {alert.rule_id: alert for alert in alerts}
     for item in recommendations:
+        item["alert"] = alerts_by_rule.get(item["rule"].pk)
         item["suggestion_token"] = signing.dumps({
             "organization": organization.pk,
             "rule": item["rule"].pk,
@@ -78,7 +80,22 @@ def reorder_list(request):
         "rules": rules,
         "recommendations": recommendations,
         "can_manage_rules": request.membership.role in ("owner", "admin", "manager"),
+        "can_ack_alerts": request.membership.role in STOCK_ROLES,
+        "alerts": alerts,
     })
+
+
+@membership_required(STOCK_ROLES)
+@require_POST
+def reorder_alert_acknowledge(request, alert_id):
+    from .alerts import acknowledge_reorder_alert
+    try:
+        acknowledge_reorder_alert(organization=request.membership.organization, actor=request.user, alert_id=alert_id)
+    except StockError as error:
+        messages.error(request, str(error))
+    else:
+        messages.success(request, "Replenishment alert acknowledged. It will reopen if stock recovers and later drops again.")
+    return redirect("reorder_list")
 
 @membership_required(("owner", "admin", "manager"))
 @require_http_methods(["GET", "POST"])

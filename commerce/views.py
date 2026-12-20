@@ -1,13 +1,15 @@
 from django.contrib import messages
 from django.core.paginator import Paginator
 from django.db import IntegrityError
+from django.http import HttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.http import require_http_methods, require_POST
 from accounts.services import WRITE_ROLES, STOCK_ROLES, membership_required
 from inventory.models import StockReservation
-from .forms import PartyForm, SalesOrderForm, DispatchForm, QuoteForm, QuoteConvertForm, PurchaseOrderForm, ReceiveForm
+from inventory.services import StockError
+from .forms import PartyForm, SalesOrderForm, DispatchForm, BulkLineQuantityForm, QuoteForm, QuoteConvertForm, PurchaseOrderForm, ReceiveForm
 from .models import Party, Quote, SalesOrder, SalesOrderLine, PurchaseOrder, PurchaseOrderLine
-from .services import CommerceError, InsufficientStock, create_order, cancel_order, dispatch_order, create_quote, accept_quote, mark_quote_sent, convert_quote_to_order, create_purchase_order, approve_purchase_order, receive_purchase_order
+from .services import CommerceError, create_order, cancel_order, dispatch_order, create_quote, accept_quote, mark_quote_sent, convert_quote_to_order, create_purchase_order, approve_purchase_order, receive_purchase_order
 
 def _party_urls(kind):
     return ("customer_list", "customer_create", "customer_edit") if kind == Party.Kind.CUSTOMER else ("supplier_list", "supplier_create", "supplier_edit")
@@ -93,7 +95,7 @@ def order_create(request):
     if request.method=="POST" and form.is_valid():
         d=form.cleaned_data
         try: order=create_order(organization=org,actor=request.user,customer=d["customer"],location=d["location"],lines=d["lines"])
-        except (CommerceError,InsufficientStock) as exc: form.add_error(None,str(exc))
+        except (CommerceError,StockError) as exc: form.add_error(None,str(exc))
         else: messages.success(request,"Order created and available stock reserved."); return redirect("order_detail",order_id=order.pk)
     return render(request,"commerce/order_form.html",{"form":form})
 
@@ -101,7 +103,7 @@ def order_create(request):
 def order_detail(request,order_id):
     org=request.membership.organization
     order=get_object_or_404(SalesOrder.objects.filter(organization=org).select_related("customer","location"),pk=order_id)
-    lines=order.lines.select_related("product").all()
+    lines=order.lines.select_related("product").prefetch_related("product__codes").all()
     reservations=StockReservation.objects.filter(sales_order=order).select_related("product")
     return render(request,"commerce/order_detail.html",{"order":order,"lines":lines,"reservations":reservations})
 
@@ -116,9 +118,35 @@ def order_dispatch(request,order_id,line_id):
     if request.method=="POST" and form.is_valid():
         d=form.cleaned_data
         try: dispatch_order(organization=org,actor=request.user,order=order,idempotency_key=d["idempotency_key"],quantities={line.pk:d["quantity"]})
-        except (CommerceError,InsufficientStock) as exc: form.add_error(None,str(exc))
+        except (CommerceError,StockError) as exc: form.add_error(None,str(exc))
         else: messages.success(request,"Dispatch recorded in stock history."); return redirect("order_detail",order_id=order.pk)
     return render(request,"commerce/dispatch_form.html",{"form":form,"order":order,"line":line,"reservation":reservation})
+
+@membership_required(STOCK_ROLES)
+@require_http_methods(["GET","POST"])
+def order_dispatch_bulk(request,order_id):
+    org=request.membership.organization
+    order=get_object_or_404(SalesOrder.objects.filter(organization=org),pk=order_id)
+    reservations={item.product_id:item for item in StockReservation.objects.filter(sales_order=order).select_related("product")}
+    lines=[]
+    for line in order.lines.select_related("product").prefetch_related("product__codes").order_by("pk"):
+        reservation=reservations.get(line.product_id)
+        if reservation and reservation.open_quantity>0:
+            lines.append((line.pk,f"{line.description or line.product.name} · {line.product.primary_code}",reservation.open_quantity))
+    if order.status!=SalesOrder.Status.OPEN or not lines:
+        messages.info(request,"This order has no remaining quantities to dispatch.")
+        return redirect("order_detail",order_id=order.pk)
+    form=BulkLineQuantityForm(request.POST or None,items=lines)
+    if request.method=="POST" and form.is_valid():
+        data=form.cleaned_data
+        try:
+            dispatch_order(organization=org,actor=request.user,order=order,idempotency_key=data["idempotency_key"],quantities=data["quantities"])
+        except (CommerceError,StockError) as exc:
+            form.add_error(None,str(exc))
+        else:
+            messages.success(request,"Selected quantities were dispatched together and recorded in stock history.")
+            return redirect("order_detail",order_id=order.pk)
+    return render(request,"commerce/bulk_dispatch_form.html",{"form":form,"order":order,"action":"dispatch"})
 
 @membership_required(WRITE_ROLES)
 @require_http_methods(["POST"])
@@ -170,13 +198,13 @@ def quote_convert(request,quote_id):
     form=QuoteConvertForm(request.POST or None,organization=org)
     if request.method=="POST" and form.is_valid():
         try: order=convert_quote_to_order(organization=org,actor=request.user,quote=quote,location=form.cleaned_data["location"])
-        except (CommerceError,InsufficientStock) as exc: form.add_error(None,str(exc))
+        except (CommerceError,StockError) as exc: form.add_error(None,str(exc))
         else: messages.success(request,"Quote converted to an order and stock reserved."); return redirect("order_detail",order_id=order.pk)
     return render(request,"commerce/quote_convert.html",{"form":form,"quote":quote})
 
 @membership_required()
 def purchase_order_list(request):
-    orders=PurchaseOrder.objects.filter(organization=request.membership.organization).select_related("supplier","location").order_by("-created_at")
+    orders=PurchaseOrder.objects.filter(organization=request.membership.organization).select_related("supplier","location").prefetch_related("lines__product").order_by("-created_at")
     return render(request,"commerce/purchase_order_list.html",{"orders":orders})
 
 @membership_required(WRITE_ROLES)
@@ -219,9 +247,34 @@ def purchase_order_receive(request,order_id,line_id):
     if request.method=="POST" and form.is_valid():
         d=form.cleaned_data
         try: receive_purchase_order(organization=org,actor=request.user,order=order,idempotency_key=d["idempotency_key"],quantities={line.pk:d["quantity"]})
-        except (CommerceError,InsufficientStock) as exc: form.add_error(None,str(exc))
+        except (CommerceError,StockError) as exc: form.add_error(None,str(exc))
         else: messages.success(request,"Goods receipt recorded in stock history."); return redirect("purchase_order_list")
     return render(request,"commerce/receive_form.html",{"form":form,"order":order,"line":line})
+
+@membership_required(STOCK_ROLES)
+@require_http_methods(["GET","POST"])
+def purchase_order_receive_bulk(request,order_id):
+    org=request.membership.organization
+    order=get_object_or_404(PurchaseOrder.objects.filter(organization=org),pk=order_id)
+    lines=[]
+    for line in order.lines.select_related("product").prefetch_related("product__codes").order_by("pk"):
+        remaining=line.quantity-line.quantity_received
+        if remaining>0:
+            lines.append((line.pk,f"{line.description or line.product.name} · {line.product.primary_code}",remaining))
+    if order.status!=PurchaseOrder.Status.APPROVED or not lines:
+        messages.info(request,"This purchase order has no remaining approved quantities to receive.")
+        return redirect("purchase_order_list")
+    form=BulkLineQuantityForm(request.POST or None,items=lines)
+    if request.method=="POST" and form.is_valid():
+        data=form.cleaned_data
+        try:
+            receive_purchase_order(organization=org,actor=request.user,order=order,idempotency_key=data["idempotency_key"],quantities=data["quantities"])
+        except (CommerceError,StockError) as exc:
+            form.add_error(None,str(exc))
+        else:
+            messages.success(request,"Selected quantities were received together and recorded in stock history.")
+            return redirect("purchase_order_list")
+    return render(request,"commerce/bulk_dispatch_form.html",{"form":form,"order":order,"action":"receive"})
 
 @membership_required()
 def operations_report(request):
@@ -229,6 +282,17 @@ def operations_report(request):
     days_raw=request.GET.get("days","30")
     days=int(days_raw) if days_raw in ("7","30","90") else 30
     return render(request,"commerce/operations_report.html",operational_report(request.membership.organization,days))
+
+@membership_required()
+def operations_report_export(request):
+    from django.utils.text import slugify
+    from .reporting import operational_report_csv
+    raw=request.GET.get("days","30")
+    days=int(raw) if raw in ("7","30","90") else 30
+    response=HttpResponse(operational_report_csv(request.membership.organization,days),content_type="text/csv; charset=utf-8")
+    response["Content-Disposition"]=f'attachment; filename="{slugify(request.membership.organization.slug)}-operations-{days}d.csv"'
+    response["X-Content-Type-Options"]="nosniff"
+    return response
 
 @membership_required()
 def sales_return_list(request):
@@ -268,7 +332,7 @@ def sales_return_detail(request,return_id):
     if request.method=="POST" and request.POST.get("action")=="approve":
         if form.is_valid():
             try: approve_sales_return(organization=org,actor=request.user,return_id=record.pk,restock_quantity=form.cleaned_data["restock_quantity"])
-            except CommerceError as exc: form.add_error(None,str(exc))
+            except (CommerceError,StockError) as exc: form.add_error(None,str(exc))
             else: messages.success(request,"Return inspection recorded. Only accepted resellable quantities were added to stock."); return redirect("sales_return_detail",return_id=record.pk)
     elif request.method=="POST" and request.POST.get("action")=="reject":
         try: reject_sales_return(organization=org,actor=request.user,return_id=record.pk)

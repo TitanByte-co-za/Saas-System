@@ -1,1 +1,22 @@
-{% extends "base.html" %}{% block title %}Import & export · StockSystem{% endblock %}{% block content %}<div class="page-heading"><div><p class="eyebrow">DATA PORTABILITY</p><h1>Import & export</h1><p class="muted">Preview product rows and opening stock before committing them.</p></div><a class="button secondary" href="{% url 'export_products' %}">Export products CSV</a></div><section class="panel narrow"><h2>Preview an import</h2><p>Upload a UTF-8 CSV or XLSX file, up to 5 MB and 500 data rows. Required columns: <code>product_name</code>, <code>category</code>. Optional columns: <code>stock_code</code>, <code>alternate_codes</code> (separate multiple values with |), <code>unit</code>, <code>description</code>, <code>is_archived</code>, <code>location_code</code>, <code>quantity</code>.</p><p>Categories and active locations must already exist. Existing identifiers are not merged. Repeated primary codes are grouped only when product details match and each row names a different location. A positive opening quantity requires a valid location.</p><p><a href="{% url 'import_template' %}">Download the CSV template</a></p><form method="post" enctype="multipart/form-data">{% csrf_token %}{% if form.non_field_errors %}<div class="form-error" role="alert">{{ form.non_field_errors }}</div>{% endif %}<label for="id_file">Import file</label>{{ form.file }}{% for error in form.file.errors %}<span class="form-error">{{ error }}</span>{% endfor %}<button class="button">Preview import</button></form></section><section class="panel"><h2>Recent previews</h2>{% if batches %}<ul class="simple-list">{% for batch in batches %}<li><a href="{% url 'import_detail' batch.id %}">{{ batch.original_filename }}</a><span>{{ batch.get_status_display }} · {{ batch.row_count }} rows</span></li>{% endfor %}</ul>{% else %}<p class="muted">Import previews for this organization will appear here.</p>{% endif %}</section>{% endblock %}
+{% extends "base.html" %}
+{% block title %}Import & export · StockSystem{% endblock %}
+{% block content %}
+<div class="page-heading"><div><p class="eyebrow">DATA PORTABILITY</p><h1>Import & export</h1><p class="muted">Preview products and opening stock before committing.</p></div><a class="button secondary" href="{% url 'export_products' %}">Export products CSV</a></div>
+<section class="panel narrow">
+  <h2>Preview an import</h2>
+  <p>Upload a UTF-8 CSV or XLSX file, up to 5 MB and 500 data rows. Required product fields are product name and category. Optional fields include stock codes, unit, description, archived status, location code and opening quantity.</p>
+  <p>Categories and active locations must already exist. Existing identifiers are not merged. Repeated primary codes are grouped only when product details match and each row names a different location. A positive opening quantity requires a valid location.</p>
+  <p><a href="{% url 'import_template' %}">Download the CSV template</a></p>
+  <form method="post" enctype="multipart/form-data">
+    {% csrf_token %}
+    {% if form.non_field_errors %}<div class="form-error" role="alert">{{ form.non_field_errors }}</div>{% endif %}
+    <label for="id_file">Import file</label>{{ form.file }}{% for error in form.file.errors %}<span class="form-error">{{ error }}</span>{% endfor %}
+    <details><summary>Map custom file columns</summary><p class="muted">Leave fields blank to use the automatic header matches. When your file uses different labels, enter the exact column heading from the first row. Matching ignores letter case.</p>
+      {% for field in form %}{% if field.name != 'file' %}<label for="{{ field.id_for_label }}">{{ field.label }}</label>{{ field }}{% for error in field.errors %}<span class="form-error">{{ error }}</span>{% endfor %}{% endif %}{% endfor %}
+      <p class="muted">Columns that are not mapped to a supported field are ignored.</p>
+    </details>
+    <button class="button">Preview import</button>
+  </form>
+</section>
+<section class="panel"><h2>Recent previews</h2>{% if batches %}<ul class="simple-list">{% for batch in batches %}<li><a href="{% url 'import_detail' batch.id %}">{{ batch.original_filename }}</a><span>{{ batch.get_status_display }} · {{ batch.row_count }} rows</span></li>{% endfor %}</ul>{% else %}<p class="muted">Import previews for this organization will appear here.</p>{% endif %}</section>
+{% endblock %}

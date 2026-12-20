@@ -9,7 +9,7 @@ from django.urls import reverse
 from accounts.models import Membership, Organization
 from catalog.models import Category, Product, ProductCode, StockLocation
 from catalog.services import create_product
-from .models import StockBalance, StockMovement, StockTransaction, StockReservation, ReorderRule, Stocktake, StocktakeLine
+from .models import StockBalance, StockMovement, StockTransaction, StockReservation, ReorderRule, ReorderAlert, Stocktake, StocktakeLine
 from .services import IdempotencyConflict, InsufficientStock, StockError, apply_stock_transaction, reorder_recommendations
 from .stocktakes import create_stocktake, record_stocktake_count, record_stocktake_counts, post_stocktake, restart_stocktake
 
@@ -215,6 +215,51 @@ class ReorderRuleTests(TestCase):
         rule.is_enabled=True; rule.save(update_fields=("is_enabled",))
         self.product.is_archived=True; self.product.save(update_fields=("is_archived",))
         self.assertEqual(reorder_recommendations(self.org),[])
+
+    def test_persistent_alert_is_deduplicated_acknowledged_and_reopened_after_recovery(self):
+        from .alerts import reconcile_reorder_alerts
+        from commerce.models import PurchaseOrder
+        self.create_rule(reorder_point="7",target_level="12")
+        alerts,recommendations=reconcile_reorder_alerts(self.org)
+        self.assertEqual(len(recommendations),1)
+        self.assertEqual(len(alerts),1)
+        first=alerts[0]
+        self.assertEqual(first.status,ReorderAlert.Status.ACTIVE)
+        dashboard=self.client.get(reverse("dashboard"))
+        self.assertEqual(dashboard.context["active_reorder_alerts"][0].pk,first.pk)
+        self.assertEqual(reconcile_reorder_alerts(self.org)[0][0].pk,first.pk)
+        self.assertEqual(ReorderAlert.objects.count(),1)
+        response=self.client.post(reverse("reorder_alert_acknowledge",args=(first.pk,)))
+        self.assertEqual(response.status_code,302)
+        first.refresh_from_db()
+        self.assertEqual(first.status,ReorderAlert.Status.ACKNOWLEDGED)
+        self.assertEqual(first.acknowledged_by_id,self.user.pk)
+        apply_stock_transaction(organization=self.org,actor=self.user,product_id=self.product.pk,kind="receive",changes=[(self.location,Decimal("8"))],reason="Replenished",idempotency_key=uuid.uuid4())
+        self.assertEqual(reconcile_reorder_alerts(self.org)[0],[])
+        first.refresh_from_db()
+        self.assertEqual(first.status,ReorderAlert.Status.RESOLVED)
+        apply_stock_transaction(organization=self.org,actor=self.user,product_id=self.product.pk,kind="issue",changes=[(self.location,Decimal("-2"))],reason="Stock used",idempotency_key=uuid.uuid4())
+        current,recommendations=reconcile_reorder_alerts(self.org)
+        self.assertEqual(len(current),1)
+        self.assertNotEqual(current[0].pk,first.pk)
+        self.assertEqual(current[0].status,ReorderAlert.Status.ACTIVE)
+        self.assertEqual(PurchaseOrder.objects.filter(organization=self.org).count(),0)
+
+    def test_alert_acknowledgement_is_tenant_and_role_scoped(self):
+        from .alerts import acknowledge_reorder_alert, reconcile_reorder_alerts
+        self.create_rule()
+        alert=reconcile_reorder_alerts(self.org)[0][0]
+        other=Organization.objects.create(name="Other alert tenant")
+        with self.assertRaises(StockError):
+            acknowledge_reorder_alert(organization=other,actor=self.user,alert_id=alert.pk)
+        Membership.objects.filter(user=self.user,organization=self.org).update(role=Membership.Role.READ_ONLY)
+        with self.assertRaises(StockError):
+            acknowledge_reorder_alert(organization=self.org,actor=self.user,alert_id=alert.pk)
+        response=self.client.get(reverse("reorder_list"))
+        self.assertNotContains(response,"Acknowledge")
+        self.assertContains(response,"Needs attention")
+        alert.refresh_from_db()
+        self.assertEqual(alert.status,ReorderAlert.Status.ACTIVE)
 
 class StocktakeTests(TestCase):
     def setUp(self):
@@ -468,3 +513,18 @@ class InventoryConcurrencyTests(TransactionTestCase):
         self.assertEqual(Stocktake.objects.get(pk=stocktake.pk).status,Stocktake.Status.POSTED)
         self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,Decimal("3.000"))
         self.assertEqual(StockTransaction.objects.filter(reason=f"Stocktake #{stocktake.pk} variance").count(),1)
+
+    def test_concurrent_reorder_reconciliation_creates_one_active_alert(self):
+        from .alerts import reconcile_reorder_alerts
+        ReorderRule.objects.create(organization=self.organization,product=self.product,location=self.location,reorder_point=Decimal("6"),target_level=Decimal("7"))
+        barrier=Barrier(2)
+        def reconcile():
+            try:
+                barrier.wait(timeout=10)
+                reconcile_reorder_alerts(self.organization)
+            finally:
+                connections.close_all()
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            list(executor.map(lambda _: reconcile(),range(2)))
+        self.assertEqual(ReorderAlert.objects.filter(rule__organization=self.organization,status=ReorderAlert.Status.ACTIVE).count(),1)
+        self.assertEqual(ReorderAlert.objects.filter(rule__organization=self.organization).count(),1)

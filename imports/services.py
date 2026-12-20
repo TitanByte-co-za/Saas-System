@@ -39,7 +39,19 @@ def _normalize_header(value):
     key = re.sub(r"[^a-z0-9]+", "_", str(value or "").strip().lower()).strip("_")
     return HEADER_ALIASES.get(key, key)
 
-def _read_records(content, filename):
+
+def _has_cell_data(value):
+    if isinstance(value, str):
+        return bool(value.strip())
+    return value is not None
+
+MAPPABLE_FIELDS = {
+    "product_name", "category", "stock_code", "alternate_codes", "unit",
+    "description", "is_archived", "location_code", "quantity",
+}
+
+
+def _read_records(content, filename, column_mapping=None):
     suffix = PurePath(filename).suffix.lower()
     if suffix == ".csv":
         try:
@@ -84,19 +96,45 @@ def _read_records(content, filename):
         raise ImportValidationError("Upload a .csv or .xlsx file.")
     if not rows:
         raise ImportValidationError("The file is empty.")
-    headers = [_normalize_header(value) for value in rows[0]]
+    raw_headers = [str(value or "").strip() for value in rows[0]]
+    normalized_headers = [_normalize_header(value) for value in raw_headers]
+    if len(normalized_headers) != len(set(normalized_headers)):
+        raise ImportValidationError("The file contains duplicate columns after header normalization.")
+    header_indices = {key: index for index, key in enumerate(normalized_headers) if key}
+    mapped_indices = {}
+    for target, source in (column_mapping or {}).items():
+        if not source:
+            continue
+        if target not in MAPPABLE_FIELDS:
+            raise ImportValidationError("A column mapping target is not supported.")
+        matches = [index for index, header in enumerate(raw_headers) if header.casefold() == str(source).strip().casefold()]
+        if len(matches) != 1:
+            raise ImportValidationError(f"Column '{source}' was not found exactly once in the file header.")
+        index = matches[0]
+        if index in mapped_indices.values():
+            raise ImportValidationError("Each source column can be mapped to only one product field.")
+        mapped_indices[target] = index
+    for target, index in mapped_indices.items():
+        existing_index = header_indices.get(target)
+        if existing_index is not None and existing_index != index:
+            raise ImportValidationError(f"More than one file column maps to {target}. Leave its mapping blank or remove the duplicate source column.")
+        header_indices[target] = index
+    headers = list(header_indices)
     if not REQUIRED_FIELDS.issubset(set(headers)):
         raise ImportValidationError("The header row must include product_name and category (common name variants are accepted).")
-    if len(headers) != len(set(headers)):
-        raise ImportValidationError("The file contains duplicate columns after header normalization.")
     if len(rows) - 1 > MAX_ROWS:
         raise ImportValidationError(f"A file may contain at most {MAX_ROWS} data rows.")
     records = []
-    for values in rows[1:]:
-        if not any(value not in (None, "") for value in values):
+    for row_number, values in enumerate(rows[1:], start=2):
+        if any(
+            _has_cell_data(value) and (index >= len(raw_headers) or not raw_headers[index])
+            for index, value in enumerate(values)
+        ):
+            raise ImportValidationError(f"Row {row_number} contains data under a blank or missing column heading.")
+        if not any(_has_cell_data(value) for value in values):
             continue
         record = {}
-        for index, key in enumerate(headers):
+        for key, index in header_indices.items():
             value = values[index] if index < len(values) else ""
             record[key] = "" if value is None else str(value).strip()
         records.append(record)
@@ -232,7 +270,7 @@ def _validate_records(organization, records, row_numbers=None):
         }, "errors": errors})
     return staged
 
-def preview_import(*, organization, actor, uploaded_file):
+def preview_import(*, organization, actor, uploaded_file, column_mapping=None):
     roles = (Membership.Role.OWNER, Membership.Role.ADMIN, Membership.Role.MANAGER)
     if not Membership.objects.filter(organization=organization, user=actor, is_active=True, role__in=roles).exists():
         raise ImportValidationError("An active catalog manager membership is required.")
@@ -241,7 +279,7 @@ def preview_import(*, organization, actor, uploaded_file):
         raise ImportValidationError("Files must be 5 MB or smaller.")
     filename = PurePath(uploaded_file.name).name[:240]
     file_hash = hashlib.sha256(content).hexdigest()
-    records = _read_records(content, filename)
+    records = _read_records(content, filename, column_mapping=column_mapping)
     rows = _validate_records(organization, records)
     batch = ImportBatch.objects.create(organization=organization, created_by=actor, original_filename=filename, file_sha256=file_hash, row_count=len(rows))
     ImportRow.objects.bulk_create([ImportRow(batch=batch, row_number=row["row_number"], data=row["data"], errors=row["errors"]) for row in rows])

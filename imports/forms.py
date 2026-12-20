@@ -2,6 +2,15 @@ from django import forms
 
 class ImportUploadForm(forms.Form):
     file = forms.FileField()
+    source_product_name = forms.CharField(max_length=200, required=False, label="Product name column")
+    source_category = forms.CharField(max_length=200, required=False, label="Category column")
+    source_stock_code = forms.CharField(max_length=200, required=False, label="Primary stock code column")
+    source_alternate_codes = forms.CharField(max_length=200, required=False, label="Alternate codes column")
+    source_unit = forms.CharField(max_length=200, required=False, label="Unit column")
+    source_description = forms.CharField(max_length=200, required=False, label="Description column")
+    source_is_archived = forms.CharField(max_length=200, required=False, label="Archived status column")
+    source_location_code = forms.CharField(max_length=200, required=False, label="Location code column")
+    source_quantity = forms.CharField(max_length=200, required=False, label="Opening quantity column")
 
 
 class ImportRowCorrectionForm(forms.Form):

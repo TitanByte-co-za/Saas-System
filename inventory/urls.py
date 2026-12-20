@@ -5,6 +5,7 @@ urlpatterns = [
     path("", views.movement_list, name="movement_list"),
     path("new/", views.transaction_create, name="transaction_create"),
     path("reorder/", views.reorder_list, name="reorder_list"),
+    path("reorder/alerts/<int:alert_id>/acknowledge/", views.reorder_alert_acknowledge, name="reorder_alert_acknowledge"),
     path("reorder/new/", views.reorder_rule_create, name="reorder_rule_create"),
     path("reorder/<int:rule_id>/edit/", views.reorder_rule_edit, name="reorder_rule_edit"),
     path("stocktakes/", views.stocktake_list, name="stocktake_list"),

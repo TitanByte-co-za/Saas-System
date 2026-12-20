@@ -15,8 +15,15 @@ from .services import ImportValidationError, commit_import, correct_import_row, 
 def import_upload(request):
     form = ImportUploadForm(request.POST or None, request.FILES or None)
     if request.method == "POST" and form.is_valid():
+        column_mapping = {
+            field: form.cleaned_data[f"source_{field}"]
+            for field in (
+                "product_name", "category", "stock_code", "alternate_codes", "unit",
+                "description", "is_archived", "location_code", "quantity",
+            ) if form.cleaned_data.get(f"source_{field}")
+        }
         try:
-            batch = preview_import(organization=request.membership.organization, actor=request.user, uploaded_file=form.cleaned_data["file"])
+            batch = preview_import(organization=request.membership.organization, actor=request.user, uploaded_file=form.cleaned_data["file"], column_mapping=column_mapping)
         except ImportValidationError as error:
             form.add_error("file", str(error))
         else:

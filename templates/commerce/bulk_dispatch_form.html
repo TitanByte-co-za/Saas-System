@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}{% if action == 'dispatch' %}Dispatch order{% else %}Receive purchase order{% endif %} · TitanByte{% endblock %}
+{% block content %}
+<header class="page-heading">
+  <div><p class="eyebrow">{% if action == 'dispatch' %}SALES ORDER{% else %}PURCHASE ORDER{% endif %} · #{{ order.pk }}</p><h1>{% if action == 'dispatch' %}Dispatch items{% else %}Receive items{% endif %}</h1><p class="muted">Enter quantities for any lines you are handling now. Blank lines are left unchanged.</p></div>
+  {% if action == 'dispatch' %}<a class="button secondary" href="{% url 'order_detail' order.pk %}">Back to order</a>{% else %}<a class="button secondary" href="{% url 'purchase_order_list' %}">Back to purchase orders</a>{% endif %}
+</header>
+<section class="panel narrow">
+  {% if form.non_field_errors %}<div class="form-error" role="alert">{{ form.non_field_errors }}</div>{% endif %}
+  <form method="post">{% csrf_token %}{{ form.idempotency_key }}
+    {% for field in form %}{% if field.name != 'idempotency_key' %}<label for="{{ field.id_for_label }}">{{ field.label }}</label>{{ field }}{% for error in field.errors %}<span class="form-error">{{ error }}</span>{% endfor %}{% if field.help_text %}<p class="muted">{{ field.help_text }}</p>{% endif %}{% endif %}{% endfor %}
+    <button class="button">{% if action == 'dispatch' %}Dispatch selected quantities{% else %}Receive selected quantities{% endif %}</button>
+  </form>
+</section>
+{% endblock %}

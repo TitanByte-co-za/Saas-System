@@ -47,6 +47,50 @@ class ProductImportTests(TestCase):
         self.assertEqual(Product.objects.filter(organization=self.organization).count(), 1)
         self.assertEqual(StockTransaction.objects.filter(organization=self.organization).count(), 1)
 
+    def test_custom_column_mapping_imports_renamed_headers(self):
+        upload=SimpleUploadedFile("custom.csv",b"Item Desc,Product Group,Internal SKU,Warehouse,Qty\nOil Filter,Filters,FILTER-9,MAIN,6\n",content_type="text/csv")
+        response=self.client.post(reverse("import_upload"),{
+            "file":upload,"source_product_name":"Item Desc","source_category":"product group",
+            "source_stock_code":"Internal SKU","source_location_code":"Warehouse","source_quantity":"Qty",
+        })
+        self.assertEqual(response.status_code,302)
+        batch=ImportBatch.objects.get(organization=self.organization)
+        self.assertEqual(batch.rows.get().errors,[])
+        self.client.post(reverse("import_commit",args=(batch.pk,)))
+        product=Product.objects.get(organization=self.organization)
+        self.assertEqual(product.name,"Oil Filter")
+        self.assertEqual(product.primary_code,"FILTER-9")
+        self.assertEqual(StockBalance.objects.get(product=product).on_hand,Decimal("6.000"))
+
+    def test_custom_column_mapping_rejects_missing_or_reused_source_headers(self):
+        upload=SimpleUploadedFile("custom.csv",b"Item Desc,Product Group\nOil Filter,Filters\n",content_type="text/csv")
+        response=self.client.post(reverse("import_upload"),{
+            "file":upload,"source_product_name":"Item Desc","source_category":"Item Desc",
+        })
+        self.assertEqual(response.status_code,200)
+        self.assertIn("only one product field",str(response.context["form"].errors))
+        self.assertFalse(ImportBatch.objects.filter(organization=self.organization).exists())
+        upload=SimpleUploadedFile("custom.csv",b"Item Desc,Product Group\nOil Filter,Filters\n",content_type="text/csv")
+        response=self.client.post(reverse("import_upload"),{
+            "file":upload,"source_product_name":"Product name (missing)","source_category":"Product Group",
+        })
+        self.assertEqual(response.status_code,200)
+        self.assertIn("was not found",str(response.context["form"].errors))
+
+    def test_import_rejects_nonempty_data_without_a_header(self):
+        for text in (
+            "product_name,category,\nOil Filter,Filters,12\n",
+            "product_name,category\nOil Filter,Filters,12\n",
+            "product_name,name,category\nOil Filter,Alias,Filters\n",
+        ):
+            response=self.upload_csv(text)
+            self.assertEqual(response.status_code,200)
+            self.assertTrue(response.context["form"].errors)
+            self.assertFalse(ImportBatch.objects.filter(organization=self.organization).exists())
+        response=self.upload_csv("product_name,category,\nOil Filter,Filters,   \n")
+        self.assertEqual(response.status_code,302)
+        self.assertEqual(ImportBatch.objects.get(organization=self.organization).rows.get().errors,[])
+
     def test_invalid_row_prevents_all_or_nothing_commit(self):
         response = self.upload_csv("product_name,category,stock_code,quantity\nOil Filter,Missing,,3\n")
         self.assertEqual(response.status_code, 302)

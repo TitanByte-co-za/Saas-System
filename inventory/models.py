@@ -90,6 +90,24 @@ class ReorderRule(models.Model):
             models.CheckConstraint(condition=Q(target_level__gt=models.F("reorder_point")), name="reorder_target_above_point"),
         ]
 
+class ReorderAlert(models.Model):
+    class Status(models.TextChoices):
+        ACTIVE = "active", "Needs attention"
+        ACKNOWLEDGED = "acknowledged", "Acknowledged"
+        RESOLVED = "resolved", "Recovered"
+
+    rule = models.ForeignKey(ReorderRule, on_delete=models.PROTECT, related_name="alerts")
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.ACTIVE)
+    first_triggered_at = models.DateTimeField(auto_now_add=True)
+    acknowledged_at = models.DateTimeField(null=True, blank=True)
+    acknowledged_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, null=True, blank=True, related_name="reorder_alerts_acknowledged")
+    resolved_at = models.DateTimeField(null=True, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ("status", "-updated_at")
+        constraints = [models.UniqueConstraint(fields=("rule",), condition=Q(status__in=("active", "acknowledged")), name="unique_open_reorder_alert_per_rule")]
+
 class Stocktake(models.Model):
     class Status(models.TextChoices):
         OPEN = "open", "Open"

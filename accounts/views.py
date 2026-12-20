@@ -104,13 +104,16 @@ def organization_switch(request):
 def dashboard(request):
     from catalog.models import Product, StockLocation
     from inventory.models import StockTransaction
-    from inventory.services import stock_availability_queryset, reorder_recommendations
+    from inventory.services import stock_availability_queryset
+    from inventory.alerts import reconcile_reorder_alerts
     organization = request.membership.organization
+    active_alerts, recommendations = reconcile_reorder_alerts(organization)
     return render(request, "dashboard.html", {
         "product_count": Product.objects.filter(organization=organization, is_archived=False).count(),
         "location_count": StockLocation.objects.filter(organization=organization, is_active=True).count(),
         "movement_count": StockTransaction.objects.filter(organization=organization).count(),
         "low_stock_count": stock_availability_queryset(organization).filter(available__lte=0).count(),
-        "reorder_alert_count": len(reorder_recommendations(organization)),
+        "reorder_alert_count": len(recommendations),
+        "active_reorder_alerts": [alert for alert in active_alerts if alert.status == "active"][:5],
         "organizations": Membership.objects.filter(user=request.user, is_active=True).select_related("organization"),
     })

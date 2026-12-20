@@ -161,6 +161,37 @@ class DispatchForm(forms.Form):
         if not self.is_bound: self.initial["idempotency_key"]=uuid.uuid4()
     def clean_quantity(self): return _decimal(self.cleaned_data["quantity"],max_places=3,positive=True)
 
+
+class BulkLineQuantityForm(forms.Form):
+    idempotency_key=forms.UUIDField(widget=forms.HiddenInput)
+    def __init__(self,*args,items,**kwargs):
+        super().__init__(*args,**kwargs)
+        self.items={int(item[0]):(item[1],item[2]) for item in items}
+        for line_id,(label,remaining) in self.items.items():
+            self.fields[f"quantity_{line_id}"]=forms.CharField(
+                max_length=24,required=False,label=label,
+                help_text=f"Up to {remaining} remaining.",
+            )
+        if not self.is_bound:
+            self.initial["idempotency_key"]=uuid.uuid4()
+    def clean(self):
+        cleaned=super().clean(); quantities={}
+        for line_id,(_,remaining) in self.items.items():
+            field_name=f"quantity_{line_id}"
+            raw=cleaned.get(field_name)
+            if raw in (None,""): continue
+            try: quantity=_decimal(raw,max_places=3,positive=True)
+            except forms.ValidationError as exc:
+                self.add_error(field_name,str(exc)); continue
+            if quantity>remaining:
+                self.add_error(field_name,"Quantity cannot exceed the remaining amount.")
+                continue
+            quantities[line_id]=quantity
+        if not quantities and not self.errors:
+            self.add_error(None,"Enter a quantity for at least one line.")
+        cleaned["quantities"]=quantities
+        return cleaned
+
 def _decimal(raw,*,max_places,positive):
     try: value=Decimal(raw)
     except (InvalidOperation,TypeError): raise forms.ValidationError("Enter a valid number.")

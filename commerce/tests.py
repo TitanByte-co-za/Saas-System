@@ -118,6 +118,21 @@ class CommerceWorkflowTests(TestCase):
         self.assertEqual(self.client.get(reverse("operations_report"),{"days":"999"}).context["days"],30)
         self.assertEqual(self.client.get(reverse("operations_report"),{"days":"abc"}).context["days"],30)
 
+    def test_operations_report_csv_is_tenant_scoped_and_formula_safe(self):
+        StockLocation.objects.create(organization=self.org,name='=HYPERLINK("https://bad")',code="FORMULA")
+        apply_stock_transaction(organization=self.org,actor=self.user,product_id=self.product.pk,kind="issue",changes=[(self.location,Decimal("-2"))],reason="Sale",idempotency_key=uuid.uuid4())
+        foreign=Organization.objects.create(name="Private report data")
+        StockLocation.objects.create(organization=foreign,name="Private Location",code="PRIVATE")
+        self.client.force_login(self.user)
+        response=self.client.get(reverse("operations_report_export"),{"days":"7"})
+        body=response.content.decode("utf-8")
+        self.assertEqual(response.status_code,200)
+        self.assertIn("text/csv",response["Content-Type"])
+        self.assertIn("Last 7 days",body)
+        self.assertIn("'=HYPERLINK",body)
+        self.assertIn(",net_quantity,-2",body)
+        self.assertNotIn("Private Location",body)
+
     def test_partial_return_is_capped_by_dispatched_quantity_and_only_inspected_stock_reenters(self):
         order=self.order(5); line=order.lines.get(); dispatch_key=uuid.uuid4()
         dispatch_order(organization=self.org,actor=self.user,order=order,idempotency_key=dispatch_key,quantities={line.pk:"2"})
@@ -359,6 +374,61 @@ class CommerceWorkflowTests(TestCase):
         response=self.client.post(f"/commerce/purchases/{po.pk}/lines/{line.pk}/receive/",{"quantity":"2","idempotency_key":uuid.uuid4()})
         self.assertEqual(response.status_code,302)
         self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,Decimal("12.000"))
+
+    def test_bulk_dispatch_form_rejects_overage_then_posts_selected_lines(self):
+        second=create_product(organization=self.org,actor=self.user,category=self.product.category,name="Second filter")
+        apply_stock_transaction(organization=self.org,actor=self.user,product_id=second.pk,kind="receive",changes=[(self.location,Decimal("5"))],reason="Opening",idempotency_key=uuid.uuid4())
+        order=create_order(organization=self.org,actor=self.user,customer=self.customer,location=self.location,lines=[(self.product.pk,"4","2.50"),(second.pk,"3","1.00")])
+        lines={line.product_id:line for line in order.lines.all()}
+        self.client.force_login(self.user)
+        url=reverse("order_dispatch_bulk",args=(order.pk,))
+        response=self.client.post(url,{"idempotency_key":str(uuid.uuid4()),f"quantity_{lines[self.product.pk].pk}":"2",f"quantity_{lines[second.pk].pk}":"4"})
+        self.assertEqual(response.status_code,200)
+        self.assertIn("remaining amount",str(response.context["form"].errors))
+        self.assertEqual(StockReservation.objects.get(sales_order=order,product=self.product).quantity_fulfilled,Decimal("0.000"))
+        response=self.client.post(url,{"idempotency_key":str(uuid.uuid4()),f"quantity_{lines[self.product.pk].pk}":"2",f"quantity_{lines[second.pk].pk}":"1"})
+        self.assertEqual(response.status_code,302)
+        self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,Decimal("8.000"))
+        self.assertEqual(StockBalance.objects.get(product=second,location=self.location).on_hand,Decimal("4.000"))
+
+    def test_bulk_receipt_form_rejects_overage_then_receives_multiple_lines(self):
+        second=create_product(organization=self.org,actor=self.user,category=self.product.category,name="Second filter")
+        po=create_purchase_order(organization=self.org,actor=self.user,supplier=self.supplier,location=self.location,lines=[(self.product.pk,"3"),(second.pk,"2")])
+        approve_purchase_order(organization=self.org,actor=self.user,order=po)
+        lines={line.product_id:line for line in po.lines.all()}
+        self.client.force_login(self.user)
+        url=reverse("purchase_order_receive_bulk",args=(po.pk,))
+        response=self.client.post(url,{"idempotency_key":str(uuid.uuid4()),f"quantity_{lines[self.product.pk].pk}":"2",f"quantity_{lines[second.pk].pk}":"3"})
+        self.assertEqual(response.status_code,200)
+        self.assertIn("remaining amount",str(response.context["form"].errors))
+        self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,Decimal("10.000"))
+        response=self.client.post(url,{"idempotency_key":str(uuid.uuid4()),f"quantity_{lines[self.product.pk].pk}":"2",f"quantity_{lines[second.pk].pk}":"1"})
+        self.assertEqual(response.status_code,302)
+        self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,Decimal("12.000"))
+        self.assertEqual(StockBalance.objects.get(product=second,location=self.location).on_hand,Decimal("1.000"))
+
+    def test_archived_product_stock_errors_return_to_bulk_forms_without_partial_changes(self):
+        order=self.order(2)
+        po=create_purchase_order(organization=self.org,actor=self.user,supplier=self.supplier,location=self.location,lines=[(self.product.pk,"3")])
+        approve_purchase_order(organization=self.org,actor=self.user,order=po)
+        self.product.is_archived=True
+        self.product.save(update_fields=("is_archived",))
+        self.client.force_login(self.user)
+        order_line=order.lines.get()
+        response=self.client.post(reverse("order_dispatch_bulk",args=(order.pk,)),{
+            "idempotency_key":str(uuid.uuid4()),f"quantity_{order_line.pk}":"1",
+        })
+        self.assertEqual(response.status_code,200)
+        self.assertTrue(response.context["form"].non_field_errors())
+        po_line=po.lines.get()
+        response=self.client.post(reverse("purchase_order_receive_bulk",args=(po.pk,)),{
+            "idempotency_key":str(uuid.uuid4()),f"quantity_{po_line.pk}":"1",
+        })
+        self.assertEqual(response.status_code,200)
+        self.assertTrue(response.context["form"].non_field_errors())
+        self.assertEqual(StockReservation.objects.get(sales_order=order,product=self.product).quantity_fulfilled,Decimal("0.000"))
+        self.assertEqual(PurchaseOrderLine.objects.get(pk=po_line.pk).quantity_received,Decimal("0.000"))
+        self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,Decimal("10.000"))
 
     def test_staff_can_dispatch_and_receive_but_not_approve(self):
         staff=User.objects.create_user(username="warehouse@example.test",password="test-pass-12345")

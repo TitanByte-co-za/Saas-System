@@ -1,5 +1,7 @@
 from datetime import timedelta
 from decimal import Decimal
+import csv
+import io
 
 from django.db.models import Count, Sum, F, DecimalField, ExpressionWrapper, Value
 from django.db.models.functions import Coalesce
@@ -65,3 +67,38 @@ def operational_report(organization, days=30):
         "approved_inbound_quantity": inbound_quantity,
         "receipt_count": GoodsReceipt.objects.filter(organization=organization, created_at__gte=since).count(),
     }
+
+
+def operational_report_csv(organization, days=30):
+    """Export the existing operational summary without inventing accounting fields."""
+    report = operational_report(organization, days)
+    output = io.StringIO(newline="")
+    writer = csv.writer(output)
+
+    def row(*values):
+        safe = []
+        for value in values:
+            text = str(value if value is not None else "")
+            if not isinstance(value, (int, Decimal)) and text.lstrip().startswith(("=", "+", "-", "@", "\t", "\r")):
+                text = "'" + text
+            safe.append(text)
+        writer.writerow(safe)
+
+    row("TitanByte StockSystem operations report", f"Last {report['days']} days")
+    row("Note", "Order amounts have no configured currency and are not invoiced revenue.")
+    row("Section", "Metric", "Value")
+    row("Activity", "orders_created", report["order_count"])
+    row("Activity", "stock_receipts", report["receipt_count"])
+    row("Activity", "replenishment_suggestions", report["reorder_count"])
+    row("Purchasing", "approved_purchase_orders", report["approved_po_count"])
+    row("Purchasing", "approved_inbound_quantity", report["approved_inbound_quantity"])
+    for status, value in sorted(report["order_totals"].items()):
+        row("Sales order value (currency not configured)", status, value)
+    for item in report["quote_status"]:
+        row("Quote pipeline", item["status_display"], item["count"])
+    for item in report["locations"]:
+        row("Location stock", item["location"].name, "on_hand", item["on_hand"])
+        row("Location stock", item["location"].name, "available", item["available"])
+    for item in report["movement_summary"]:
+        row("Stock movement", item["kind_display"], "entries", item["entries"], "net_quantity", item["net_quantity"])
+    return output.getvalue()
