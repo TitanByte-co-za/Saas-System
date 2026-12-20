@@ -70,6 +70,7 @@ erDiagram
 | `POST /catalog/products/new/` | Create a product, generated/preserved primary code, alternate references, and optional preferred supplier | Owner/admin/manager; supplier choices are active suppliers in the current tenant |
 | `POST /catalog/products/<id>/edit/` | Change product details/add aliases while retaining primary code and old aliases; set or clear preferred supplier | Owner/admin/manager; tenant-scoped product and supplier choices |
 | `POST /catalog/products/bulk-edit/` | Apply a category and/or unit change to up to 50 selected active products | Owner/admin/manager; tenant-scoped product/category choices; product rows are locked and updated atomically; identifiers and balances are not changed |
+| `GET /catalog/products/<id>/` | View product codes, details and per-recorded-location on-hand, reserved and available stock | Active organization member; product and stock balances are tenant-scoped; availability subtracts open customer reservations |
 | `POST /catalog/products/<id>/archive/`, `/restore/` | Preserve history while hiding/restoring product | Owner/admin/manager; tenant-scoped ID |
 | `POST /catalog/locations/new/` | Add a stock location | Owner/admin/manager |
 | `POST /inventory/new/` | Receive, issue, adjust, or transfer stock; select a product manually, by keyboard scanner, or with a supported browser camera | Owner/admin/manager/staff; product/location IDs are tenant-scoped; camera detection runs locally with manual/keyboard fallback |

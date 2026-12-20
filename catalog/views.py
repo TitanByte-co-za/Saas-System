@@ -5,7 +5,7 @@ from django.db import IntegrityError
 from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.http import require_http_methods, require_POST
 from accounts.services import WRITE_ROLES, membership_required
-from inventory.models import StockBalance
+from inventory.services import stock_availability_queryset
 from .forms import BulkProductEditForm, CategoryForm, LocationForm, ProductEditForm, ProductForm
 from .models import Category, Product, StockLocation
 from .services import CodeConflict, create_product, search_products, update_product
@@ -94,7 +94,7 @@ def product_create(request):
 def product_detail(request, product_id):
     organization = request.membership.organization
     product = get_object_or_404(Product.objects.filter(organization=organization).prefetch_related("codes"), pk=product_id)
-    balances = StockBalance.objects.filter(organization=organization, product=product).select_related("location")
+    balances = stock_availability_queryset(organization).filter(product=product).select_related("location").order_by("location__name")
     return render(request, "catalog/product_detail.html", {"product": product, "balances": balances})
 
 @membership_required(WRITE_ROLES)

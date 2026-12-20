@@ -1,10 +1,12 @@
 from django.contrib.auth.models import User
 from django.db import IntegrityError, transaction
+from decimal import Decimal
+import uuid
 from django.test import TestCase
 from django.urls import reverse
 from accounts.models import Membership, Organization
 from .codes import compressed_name
-from .models import Category, Product, ProductCode
+from .models import Category, Product, ProductCode, StockLocation
 from .services import CodeConflict, create_product, search_products
 
 class CatalogTests(TestCase):
@@ -58,6 +60,25 @@ class CatalogTests(TestCase):
         self.assertEqual(response.status_code, 404)
         response = self.client.get(reverse("product_list"), {"q": "PRIVATE1"})
         self.assertNotContains(response, "Private Part")
+
+    def test_product_detail_shows_reserved_and_available_stock_per_recorded_location(self):
+        from commerce.models import Party
+        from commerce.services import create_order
+        from inventory.services import apply_stock_transaction
+        product=create_product(organization=self.organization,actor=self.user,category=self.category,name="Counted filter")
+        location=StockLocation.objects.create(organization=self.organization,name="Main warehouse",code="MAIN")
+        apply_stock_transaction(organization=self.organization,actor=self.user,product_id=product.pk,kind="receive",
+            changes=[(location,Decimal("8"))],reason="Opening stock",idempotency_key=uuid.uuid4())
+        customer=Party.objects.create(organization=self.organization,kind=Party.Kind.CUSTOMER,name="Reserved stock customer")
+        create_order(organization=self.organization,actor=self.user,customer=customer,location=location,lines=[(product.pk,"3","1.00")])
+        self.client.force_login(self.user)
+        response=self.client.get(reverse("product_detail",args=(product.pk,)))
+        self.assertEqual(response.status_code,200)
+        balance=response.context["balances"][0]
+        self.assertEqual((balance.on_hand,balance.reserved,balance.available),
+            (Decimal("8.000"),Decimal("3.000"),Decimal("5.000")))
+        self.assertContains(response,"Reserved")
+        self.assertContains(response,"Available")
 
     def test_bulk_edit_changes_only_selected_products_and_preserves_codes(self):
         from inventory.models import StockBalance
