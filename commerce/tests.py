@@ -679,6 +679,55 @@ class CommerceWorkflowTests(TestCase):
         self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,Decimal("8.000"))
         self.assertEqual(StockBalance.objects.get(product=second,location=self.location).on_hand,Decimal("4.000"))
 
+    def test_bulk_dispatch_scan_lookup_focuses_primary_and_alternate_code_without_dispatching(self):
+        second=create_product(organization=self.org,actor=self.user,category=self.product.category,name="Scan dispatch second")
+        apply_stock_transaction(organization=self.org,actor=self.user,product_id=second.pk,kind="receive",
+            changes=[(self.location,Decimal("5"))],reason="Opening",idempotency_key=uuid.uuid4())
+        order=create_order(organization=self.org,actor=self.user,customer=self.customer,location=self.location,
+            lines=[(self.product.pk,"3","1.00"),(second.pk,"2","1.00")])
+        ProductCode.objects.create(organization=self.org,product=self.product,code="SALE-ALT",source="alternate")
+        self.client.force_login(self.user)
+        url=reverse("order_dispatch_bulk",args=(order.pk,))
+        line=order.lines.get(product=self.product)
+        for code in (self.product.primary_code,"SALE-ALT"):
+            response=self.client.post(url,{"action":"scan_lookup","scan_code":code})
+            self.assertEqual(response.status_code,200)
+            self.assertEqual(response.context["focus_field_name"],f"quantity_{line.pk}")
+            self.assertContains(response,"does not dispatch stock")
+            self.assertContains(response,"autofocus")
+            self.assertEqual(StockReservation.objects.get(sales_order=order,product=self.product).quantity_fulfilled,Decimal("0.000"))
+            self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,Decimal("10.000"))
+
+    def test_bulk_dispatch_scan_lookup_rejects_unknown_foreign_unlisted_and_fully_dispatched_codes(self):
+        second=create_product(organization=self.org,actor=self.user,category=self.product.category,name="Already dispatched filter")
+        unlisted=create_product(organization=self.org,actor=self.user,category=self.product.category,name="Unlisted dispatch filter",existing_code="UNLISTED-SALE")
+        apply_stock_transaction(organization=self.org,actor=self.user,product_id=second.pk,kind="receive",
+            changes=[(self.location,Decimal("5"))],reason="Opening",idempotency_key=uuid.uuid4())
+        order=create_order(organization=self.org,actor=self.user,customer=self.customer,location=self.location,
+            lines=[(self.product.pk,"3","1.00"),(second.pk,"2","1.00")])
+        dispatch_order(organization=self.org,actor=self.user,order=order,idempotency_key=uuid.uuid4(),
+            quantities={order.lines.get(product=second).pk:"2"})
+        foreign=Organization.objects.create(name="Foreign dispatch code")
+        foreign_user=User.objects.create_user(username="foreign-dispatch-code",password="test-pass-12345")
+        Membership.objects.create(user=foreign_user,organization=foreign,role=Membership.Role.OWNER)
+        foreign_category=Category.objects.create(organization=foreign,name="Other",code_prefix="OTH")
+        foreign_product=create_product(organization=foreign,actor=foreign_user,category=foreign_category,name="Private dispatch filter",existing_code="FOREIGN-SALE")
+        self.client.force_login(self.user)
+        url=reverse("order_dispatch_bulk",args=(order.pk,))
+        expected={
+            "UNKNOWN-SALE":"No active product has that code",
+            foreign_product.primary_code:"No active product has that code",
+            unlisted.primary_code:"not listed on this sales order",
+            second.primary_code:"already fully dispatched",
+        }
+        for code,message in expected.items():
+            response=self.client.post(url,{"action":"scan_lookup","scan_code":code})
+            self.assertEqual(response.status_code,200)
+            self.assertEqual(response.context["focus_field_name"],"")
+            self.assertContains(response,message)
+        self.assertEqual(StockReservation.objects.get(sales_order=order,product=self.product).quantity_fulfilled,Decimal("0.000"))
+        self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,Decimal("10.000"))
+
     def test_bulk_receipt_form_rejects_overage_then_receives_multiple_lines(self):
         second=create_product(organization=self.org,actor=self.user,category=self.product.category,name="Second filter")
         po=create_purchase_order(organization=self.org,actor=self.user,supplier=self.supplier,location=self.location,lines=[(self.product.pk,"3"),(second.pk,"2")])

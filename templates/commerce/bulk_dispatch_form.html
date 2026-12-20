@@ -7,14 +7,14 @@
   {% if action == 'dispatch' %}<a class="button secondary" href="{% url 'order_detail' order.pk %}">Back to order</a>{% else %}<a class="button secondary" href="{% url 'purchase_order_list' %}">Back to purchase orders</a>{% endif %}
 </header>
 <section class="panel narrow">
-  {% if action == 'receive' %}
-  <form method="post" class="panel" aria-label="Find purchase-order item by code">
+  {% if action == 'receive' or action == 'dispatch' %}
+  <form method="post" class="panel" aria-label="Find order item by code">
     {% csrf_token %}<input type="hidden" name="action" value="scan_lookup">
-    <label for="receipt_scan_code">Scan or enter a product code</label>
-    <input id="receipt_scan_code" name="scan_code" type="text" maxlength="64" autocomplete="off" data-camera-scan="lookup">
+    <label for="order_scan_code">Scan or enter a product code</label>
+    <input id="order_scan_code" name="scan_code" type="text" maxlength="64" autocomplete="off" data-camera-scan="lookup">
     <button class="button secondary" type="button" data-camera-button>Use camera to scan</button>
     <video data-camera-video playsinline muted hidden aria-label="Camera view for product barcode"></video>
-    <p class="muted" data-camera-status aria-live="polite">Scanning finds the open purchase-order line; it does not receive stock.</p>
+    <p class="muted" data-camera-status aria-live="polite">{% if action == 'receive' %}Scanning finds the open purchase-order line; it does not receive stock.{% else %}Scanning finds the open sales-order line; it does not dispatch stock.{% endif %}</p>
     <button class="button secondary" type="submit">Find item</button>
   </form>
   {% endif %}
@@ -24,5 +24,5 @@
     <button class="button">{% if action == 'dispatch' %}Dispatch selected quantities{% else %}Receive selected quantities{% endif %}</button>
   </form>
 </section>
-{% if action == 'receive' %}<script src="{% static 'camera_scanner.js' %}" defer></script>{% endif %}
+{% if action == 'receive' or action == 'dispatch' %}<script src="{% static 'camera_scanner.js' %}" defer></script>{% endif %}
 {% endblock %}

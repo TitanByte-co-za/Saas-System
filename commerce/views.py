@@ -255,16 +255,37 @@ def order_dispatch_bulk(request,order_id):
     org=request.membership.organization
     order=get_object_or_404(SalesOrder.objects.filter(organization=org),pk=order_id)
     reservations={item.product_id:item for item in StockReservation.objects.filter(sales_order=order).select_related("product")}
+    order_lines=list(order.lines.select_related("product").prefetch_related("product__codes").order_by("pk"))
     lines=[]
-    for line in order.lines.select_related("product").prefetch_related("product__codes").order_by("pk"):
+    for line in order_lines:
         reservation=reservations.get(line.product_id)
         if reservation and reservation.open_quantity>0:
             lines.append((line.pk,f"{line.description or line.product.name} · {line.product.primary_code}",reservation.open_quantity))
     if order.status!=SalesOrder.Status.OPEN or not lines:
         messages.info(request,"This order has no remaining quantities to dispatch.")
         return redirect("order_detail",order_id=order.pk)
-    form=BulkLineQuantityForm(request.POST or None,items=lines)
-    if request.method=="POST" and form.is_valid():
+    scanning=request.method=="POST" and request.POST.get("action")=="scan_lookup"
+    focus_field_name=""
+    form=BulkLineQuantityForm(None if scanning else request.POST or None,items=lines)
+    if scanning:
+        scan_code="".join(request.POST.get("scan_code","").split()).upper()
+        product_code=ProductCode.objects.filter(organization=org,code=scan_code,
+            product__organization=org,product__is_archived=False).first() if scan_code else None
+        if product_code is None:
+            messages.error(request,"No active product has that code in this workspace.")
+        else:
+            line=next((item for item in order_lines if item.product_id==product_code.product_id),None)
+            if line is None:
+                messages.error(request,"This product is not listed on this sales order.")
+            else:
+                reservation=reservations.get(line.product_id)
+                if reservation is None or reservation.open_quantity<=0:
+                    messages.error(request,"This sales-order item is already fully dispatched.")
+                else:
+                    focus_field_name=f"quantity_{line.pk}"
+                    form.fields[focus_field_name].widget.attrs["autofocus"]=True
+                    messages.success(request,f"{line.product.name} found. Enter the quantity dispatched, then submit the dispatch.")
+    elif request.method=="POST" and form.is_valid():
         data=form.cleaned_data
         try:
             dispatch_order(organization=org,actor=request.user,order=order,idempotency_key=data["idempotency_key"],quantities=data["quantities"])
@@ -273,7 +294,7 @@ def order_dispatch_bulk(request,order_id):
         else:
             messages.success(request,"Selected quantities were dispatched together and recorded in stock history.")
             return redirect("order_detail",order_id=order.pk)
-    return render(request,"commerce/bulk_dispatch_form.html",{"form":form,"order":order,"action":"dispatch"})
+    return render(request,"commerce/bulk_dispatch_form.html",{"form":form,"order":order,"action":"dispatch","focus_field_name":focus_field_name})
 
 @membership_required(WRITE_ROLES)
 @require_http_methods(["POST"])
