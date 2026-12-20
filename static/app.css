@@ -11,6 +11,7 @@ a:hover { color: #003d56; }
 nav { display: flex; gap: 1.15rem; flex: 1; }
 nav a, .user-menu { color: white; text-decoration: none; font-size: .9rem; }
 .user-menu { display: flex; gap: .8rem; align-items: center; margin-left: auto; }
+.user-menu a { color: white; }
 .org-name { border-right: 1px solid #ffffff55; padding-right: .8rem; }
 .user-menu form { margin: 0; }
 .page { max-width: 1160px; margin: 2.5rem auto 4rem; padding: 0 1.25rem; min-height: calc(100vh - 150px); }

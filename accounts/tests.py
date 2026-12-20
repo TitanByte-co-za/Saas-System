@@ -39,6 +39,32 @@ class SignupTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertFalse(User.objects.exists())
 
+
+class PasswordChangeTests(TestCase):
+    def setUp(self):
+        self.password="A-Strong-Example-Passphrase-443!"
+        self.user=User.objects.create_user(username="secure-user",password=self.password)
+
+    def test_password_change_requires_current_password_and_preserves_session(self):
+        response=self.client.get(reverse("password_change"))
+        self.assertRedirects(response,f"{reverse('login')}?next={reverse('password_change')}")
+        self.client.force_login(self.user)
+        response=self.client.post(reverse("password_change"),{
+            "old_password":"incorrect","new_password1":"Another-Strong-Example-Passphrase-779!",
+            "new_password2":"Another-Strong-Example-Passphrase-779!",
+        })
+        self.assertEqual(response.status_code,200)
+        self.user.refresh_from_db()
+        self.assertTrue(self.user.check_password(self.password))
+        new_password="Another-Strong-Example-Passphrase-779!"
+        response=self.client.post(reverse("password_change"),{
+            "old_password":self.password,"new_password1":new_password,"new_password2":new_password,
+        })
+        self.assertRedirects(response,reverse("password_change_done"))
+        self.user.refresh_from_db()
+        self.assertTrue(self.user.check_password(new_password))
+        self.assertEqual(self.client.get(reverse("password_change_done")).status_code,200)
+
 class MemberManagementTests(TestCase):
     def setUp(self):
         self.owner=User.objects.create_user(username="owner@example.test",email="owner@example.test",password="test-pass-12345")

@@ -13,7 +13,7 @@
   <nav aria-label="Main navigation">
     {% if active_membership %}<a href="{% url 'dashboard' %}">Overview</a><a href="{% url 'product_list' %}">Products</a><a href="{% url 'location_list' %}">Locations</a><a href="{% url 'movement_list' %}">Stock activity</a><a href="{% url 'stocktake_list' %}">Stocktakes</a><a href="{% url 'reorder_list' %}">Replenishment</a><a href="{% url 'order_list' %}">Sales</a><a href="{% url 'sales_return_list' %}">Returns</a><a href="{% url 'quote_list' %}">Quotes</a><a href="{% url 'customer_list' %}">Customers</a><a href="{% url 'supplier_list' %}">Suppliers</a><a href="{% url 'purchase_order_list' %}">Purchasing</a><a href="{% url 'operations_report' %}">Reports</a><a href="{% url 'import_upload' %}">Import & export</a>{% if active_membership.role == 'owner' or active_membership.role == 'admin' %}<a href="{% url 'member_list' %}">Members</a>{% endif %}{% endif %}
   </nav>
-  <div class="user-menu">{% if active_membership %}<span class="org-name">{{ active_membership.organization.name }}</span>{% endif %}<span>{{ user.first_name|default:user.username }}</span><form method="post" action="{% url 'logout' %}">{% csrf_token %}<button class="link-button" type="submit">Sign out</button></form></div>
+  <div class="user-menu">{% if active_membership %}<span class="org-name">{{ active_membership.organization.name }}</span>{% endif %}<span>{{ user.first_name|default:user.username }}</span><a href="{% url 'password_change' %}">Change password</a><form method="post" action="{% url 'logout' %}">{% csrf_token %}<button class="link-button" type="submit">Sign out</button></form></div>
   {% endif %}
 </header>
 <main id="main" class="page">
