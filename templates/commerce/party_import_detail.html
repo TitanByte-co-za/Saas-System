@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}Import preview · TitanByte{% endblock %}
+{% block content %}
+<header class="page-heading"><div><p class="eyebrow">DIRECTORY IMPORT</p><h1>{{ batch.get_kind_display|default:batch.kind|title }} CSV preview</h1><p class="muted">{{ batch.file_name }} · {{ batch.created_at }}</p></div><span class="status">{{ batch.get_status_display }}</span></header>
+{% if batch.status == 'preview' %}
+<section class="panel"><p>{{ valid_count }} valid row{{ valid_count|pluralize }}{% if errors %}; {{ errors }} row{{ errors|pluralize }} need attention{% endif %}. Nothing has been imported yet.</p>
+  <div class="table-scroll"><table><thead><tr><th>CSV row</th><th>Name</th><th>Email</th><th>Phone</th><th>Status</th><th>Validation</th></tr></thead><tbody>
+  {% for row in batch.rows %}<tr><td>{{ row.line_number }}</td><td>{{ row.data.name }}</td><td>{{ row.data.email }}</td><td>{{ row.data.phone }}</td><td>{{ row.data.status }}</td><td>{% if row.errors %}<ul class="form-error">{% for error in row.errors %}<li>{{ error }}</li>{% endfor %}</ul>{% else %}<span class="tag">Ready</span>{% endif %}</td></tr>{% endfor %}
+  </tbody></table></div>
+  <div class="actions">{% if not errors %}<form method="post" action="{% url 'party_import_commit' batch.pk %}">{% csrf_token %}<button class="button" type="submit">Import {{ valid_count }} contact{{ valid_count|pluralize }}</button></form>{% endif %}<form method="post" action="{% url 'party_import_discard' batch.pk %}">{% csrf_token %}<button class="button secondary" type="submit">Discard preview</button></form></div>
+  {% if errors %}<p class="muted">Correct the CSV and upload it again. No rows from this preview can be imported while errors remain.</p>{% endif %}
+</section>
+{% elif batch.status == 'completed' %}<section class="panel"><h2>Import completed</h2><p>Staged personal data was cleared after import. The contacts are now in the directory.</p><a class="button" href="{% if batch.kind == 'customer' %}{% url 'customer_list' %}{% else %}{% url 'supplier_list' %}{% endif %}">Open directory</a></section>
+{% else %}<section class="panel"><p>This preview was discarded and its staged contact data was cleared.</p></section>{% endif %}
+{% endblock %}

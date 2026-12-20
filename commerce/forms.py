@@ -154,6 +154,14 @@ class ProductSupplierPreferenceForm(forms.Form):
         if not self.is_bound and product:
             self.initial["preferred_supplier"]=getattr(getattr(product,"supplier_preference",None),"supplier_id",None)
 
+class PartyImportUploadForm(forms.Form):
+    file=forms.FileField(label="Customer or supplier CSV",help_text="Use a CSV downloaded from a StockSystem directory or a CSV with name, email, phone, and status columns.")
+    def clean_file(self):
+        uploaded=self.cleaned_data["file"]
+        if not uploaded.name.lower().endswith(".csv"):
+            raise forms.ValidationError("Upload a .csv file.")
+        return uploaded
+
 class ReceiveForm(forms.Form):
     quantity=forms.CharField(max_length=24)
     idempotency_key=forms.UUIDField(widget=forms.HiddenInput)

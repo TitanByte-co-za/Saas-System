@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block title %}Import {{ title }} · TitanByte{% endblock %}
+{% block content %}
+<header class="page-heading"><div><p class="eyebrow">{{ title|upper }}</p><h1>Import {{ title|lower }}</h1><p class="muted">Preview and validate a directory CSV. Transaction history is never imported.</p></div></header>
+<section class="panel narrow"><form method="post" enctype="multipart/form-data">{% csrf_token %}{% if form.non_field_errors %}<div class="form-error" role="alert">{{ form.non_field_errors }}</div>{% endif %}
+  {% for field in form %}<label for="{{ field.id_for_label }}">{{ field.label }}</label>{{ field }}{% if field.help_text %}<small>{{ field.help_text }}</small>{% endif %}{% for error in field.errors %}<span class="form-error">{{ error }}</span>{% endfor %}{% endfor %}
+  <button class="button" type="submit">Preview import</button> <a href="{% if kind == 'customer' %}{% url 'customer_list' %}{% else %}{% url 'supplier_list' %}{% endif %}">Cancel</a>
+</form></section>
+<section class="panel"><h2>Use this format</h2><p>CSV columns: <code>name,email,phone,status</code>. You can download the current directory CSV and use it as a template. Archived records are imported as archived.</p><p>Maximum: 5 MB and 500 contacts. A name that already exists in this workspace blocks the whole file.</p></section>
+{% endblock %}

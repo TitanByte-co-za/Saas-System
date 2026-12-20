@@ -3,11 +3,12 @@ from django.core.paginator import Paginator
 from django.db import IntegrityError
 from django.http import HttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
+from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_http_methods, require_POST
 from accounts.services import WRITE_ROLES, STOCK_ROLES, membership_required
 from inventory.models import StockReservation
 from inventory.services import StockError
-from .forms import PartyForm, SalesOrderForm, DispatchForm, BulkLineQuantityForm, QuoteForm, QuoteConvertForm, PurchaseOrderForm, ReceiveForm
+from .forms import PartyForm, PartyImportUploadForm, SalesOrderForm, DispatchForm, BulkLineQuantityForm, QuoteForm, QuoteConvertForm, PurchaseOrderForm, ReceiveForm
 from .models import Party, Quote, SalesOrder, SalesOrderLine, PurchaseOrder, PurchaseOrderLine
 from .services import CommerceError, create_order, cancel_order, dispatch_order, create_quote, accept_quote, mark_quote_sent, convert_quote_to_order, create_purchase_order, approve_purchase_order, receive_purchase_order
 
@@ -35,6 +36,61 @@ def party_export(request,kind):
     response["X-Content-Type-Options"]="nosniff"
     response["Cache-Control"]="private, no-store"
     return response
+
+@membership_required(WRITE_ROLES)
+@require_http_methods(["GET","POST"])
+def party_import_upload(request,kind):
+    from .party_imports import create_party_import_preview
+    if kind not in Party.Kind.values:
+        from django.http import Http404
+        raise Http404
+    form=PartyImportUploadForm(request.POST or None,request.FILES or None)
+    if request.method=="POST" and form.is_valid():
+        uploaded=form.cleaned_data["file"]
+        from .party_imports import MAX_PARTY_IMPORT_BYTES
+        if uploaded.size>MAX_PARTY_IMPORT_BYTES:
+            form.add_error("file","CSV files can be no larger than 5 MB.")
+            return render(request,"commerce/party_import_upload.html",{"form":form,"kind":kind,"title":"Customers" if kind==Party.Kind.CUSTOMER else "Suppliers"})
+        try:
+            batch=create_party_import_preview(organization=request.membership.organization,actor=request.user,kind=kind,
+                content=uploaded.read(),file_name=uploaded.name)
+        except CommerceError as error:
+            form.add_error("file",str(error))
+        else:
+            return redirect("party_import_detail",batch_id=batch.pk)
+    return render(request,"commerce/party_import_upload.html",{"form":form,"kind":kind,"title":"Customers" if kind==Party.Kind.CUSTOMER else "Suppliers"})
+
+@membership_required(WRITE_ROLES)
+@never_cache
+def party_import_detail(request,batch_id):
+    from .models import PartyImportBatch
+    batch=get_object_or_404(PartyImportBatch,organization=request.membership.organization,pk=batch_id)
+    errors=sum(bool(row.get("errors")) for row in batch.rows)
+    return render(request,"commerce/party_import_detail.html",{"batch":batch,"errors":errors,"valid_count":len(batch.rows)-errors})
+
+@membership_required(WRITE_ROLES)
+@require_POST
+def party_import_commit(request,batch_id):
+    from .party_imports import commit_party_import
+    try:
+        batch,created=commit_party_import(organization=request.membership.organization,actor=request.user,batch_id=batch_id)
+    except CommerceError as error:
+        messages.error(request,str(error))
+    else:
+        messages.success(request,"Contacts imported." if created else "This contact import was already completed; no duplicates were created.")
+    return redirect("party_import_detail",batch_id=batch_id)
+
+@membership_required(WRITE_ROLES)
+@require_POST
+def party_import_discard(request,batch_id):
+    from .party_imports import discard_party_import
+    try:
+        batch=discard_party_import(organization=request.membership.organization,actor=request.user,batch_id=batch_id)
+    except CommerceError as error:
+        messages.error(request,str(error))
+        return redirect("party_import_detail",batch_id=batch_id)
+    messages.success(request,"Import preview discarded and staged contact data cleared.")
+    return redirect("customer_list" if batch.kind==Party.Kind.CUSTOMER else "supplier_list")
 
 @membership_required(WRITE_ROLES)
 @require_http_methods(["GET","POST"])

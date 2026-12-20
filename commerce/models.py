@@ -30,6 +30,23 @@ class ProductSupplierPreference(models.Model):
             if not supplier or supplier["organization_id"]!=product_org or supplier["kind"]!=Party.Kind.SUPPLIER or supplier["is_archived"]:
                 raise ValidationError("Choose an active supplier in the product's organization.")
 
+class PartyImportBatch(models.Model):
+    class Status(models.TextChoices):
+        PREVIEW="preview","Preview"
+        COMPLETED="completed","Completed"
+        DISCARDED="discarded","Discarded"
+    organization=models.ForeignKey(Organization,on_delete=models.CASCADE,related_name="party_import_batches")
+    kind=models.CharField(max_length=12,choices=Party.Kind.choices)
+    created_by=models.ForeignKey(settings.AUTH_USER_MODEL,on_delete=models.PROTECT,related_name="party_import_batches")
+    status=models.CharField(max_length=12,choices=Status.choices,default=Status.PREVIEW)
+    file_name=models.CharField(max_length=255)
+    rows=models.JSONField(default=list)
+    created_at=models.DateTimeField(auto_now_add=True)
+    completed_at=models.DateTimeField(null=True,blank=True)
+    class Meta:
+        ordering=("-created_at",)
+        indexes=[models.Index(fields=("organization","status","created_at"),name="party_import_org_status_idx")]
+
 class Quote(models.Model):
     class Status(models.TextChoices):
         DRAFT="draft","Draft"

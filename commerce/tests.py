@@ -6,6 +6,7 @@ from urllib.parse import parse_qs, urlsplit
 from django.contrib.auth.models import User
 from django.core import signing
 from django.core.exceptions import ValidationError
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import Client, TestCase, TransactionTestCase, skipUnlessDBFeature
 from django.urls import reverse
 from django.db import connections, IntegrityError, transaction
@@ -16,11 +17,12 @@ from catalog.models import Category, Product, StockLocation
 from catalog.services import create_product
 from inventory.models import StockBalance, StockMovement, StockReservation
 from inventory.services import InsufficientStock, apply_stock_transaction
-from .models import Party, ProductSupplierPreference, PurchaseOrder, PurchaseOrderLine, Quote, SalesOrder, SalesReturn
+from .models import Party, PartyImportBatch, ProductSupplierPreference, PurchaseOrder, PurchaseOrderLine, Quote, SalesOrder, SalesReturn
 from .services import (CommerceError, approve_purchase_order, cancel_order, create_order,
                        dispatch_order, receive_purchase_order, create_quote, accept_quote, convert_quote_to_order,
                        create_sales_return, approve_sales_return, reject_sales_return, create_purchase_order)
 from .reporting import operational_report, party_directory_csv
+from .party_imports import commit_party_import, create_party_import_preview
 
 class CommerceWorkflowTests(TestCase):
     def setUp(self):
@@ -302,6 +304,80 @@ class CommerceWorkflowTests(TestCase):
         self.assertNotContains(response,"Do not include")
         self.assertContains(self.client.get(reverse("customer_export")),"Do not include")
 
+    def test_party_csv_import_previews_then_atomically_imports_and_clears_staged_pii(self):
+        content=("name,email,phone,status\nNew supplier,ops@example.test,+27123456789,active\nOld supplier,,555,archived\n").encode()
+        batch=create_party_import_preview(organization=self.org,actor=self.user,kind=Party.Kind.SUPPLIER,content=content,file_name="directory.csv")
+        self.assertEqual(len(batch.rows),2)
+        self.assertTrue(all(not row["errors"] for row in batch.rows))
+        self.assertFalse(Party.objects.filter(organization=self.org,name="New supplier").exists())
+        batch,created=commit_party_import(organization=self.org,actor=self.user,batch_id=batch.pk)
+        self.assertTrue(created)
+        self.assertEqual(batch.status,PartyImportBatch.Status.COMPLETED)
+        self.assertEqual(batch.rows,[])
+        self.assertEqual(Party.objects.get(organization=self.org,name="New supplier").email,"ops@example.test")
+        self.assertTrue(Party.objects.get(organization=self.org,name="Old supplier").is_archived)
+        batch,created=commit_party_import(organization=self.org,actor=self.user,batch_id=batch.pk)
+        self.assertFalse(created)
+        self.assertEqual(Party.objects.filter(organization=self.org,name="New supplier").count(),1)
+
+    def test_party_csv_import_blocks_existing_and_in_file_duplicates_without_partial_create(self):
+        content=("name,email,phone,status\nFresh supplier,,,active\nSupplier,,,archived\nAnother supplier,,,active\nAnother Supplier,,,active\n").encode()
+        batch=create_party_import_preview(organization=self.org,actor=self.user,kind=Party.Kind.SUPPLIER,content=content,file_name="duplicates.csv")
+        self.assertEqual(sum(bool(row["errors"]) for row in batch.rows),2)
+        with self.assertRaises(CommerceError):
+            commit_party_import(organization=self.org,actor=self.user,batch_id=batch.pk)
+        self.assertFalse(Party.objects.filter(organization=self.org,name="Fresh supplier").exists())
+        self.assertEqual(Party.objects.filter(organization=self.org,kind=Party.Kind.SUPPLIER).count(),1)
+
+    def test_party_csv_import_rejects_wrong_schema_foreign_batch_and_discard(self):
+        with self.assertRaises(CommerceError):
+            create_party_import_preview(organization=self.org,actor=self.user,kind=Party.Kind.CUSTOMER,content=b"name,email\nAlice,a@example.test\n",file_name="wrong.csv")
+        foreign=Organization.objects.create(name="Private imports")
+        foreign_user=User.objects.create_user(username="foreign-import-owner",password="test-pass-12345")
+        Membership.objects.create(user=foreign_user,organization=foreign,role=Membership.Role.OWNER)
+        batch=create_party_import_preview(organization=foreign,actor=foreign_user,kind=Party.Kind.CUSTOMER,
+            content=b"name,email,phone,status\nPrivate customer,,,active\n",file_name="private.csv")
+        with self.assertRaises(CommerceError):
+            commit_party_import(organization=self.org,actor=self.user,batch_id=batch.pk)
+        from .party_imports import discard_party_import
+        batch=discard_party_import(organization=foreign,actor=foreign_user,batch_id=batch.pk)
+        self.assertEqual(batch.status,PartyImportBatch.Status.DISCARDED)
+        self.assertEqual(batch.rows,[])
+
+    def test_party_csv_import_validates_email_and_caps_contact_rows(self):
+        invalid=create_party_import_preview(organization=self.org,actor=self.user,kind=Party.Kind.CUSTOMER,
+            content=b"name,email,phone,status\nBad address,not-an-email,,active\n",file_name="bad-contact.csv")
+        self.assertTrue(invalid.rows[0]["errors"])
+        with self.assertRaises(CommerceError):
+            commit_party_import(organization=self.org,actor=self.user,batch_id=invalid.pk)
+        rows="".join(f"Customer {index},,,active\n" for index in range(501))
+        with self.assertRaises(CommerceError):
+            create_party_import_preview(organization=self.org,actor=self.user,kind=Party.Kind.CUSTOMER,
+                content=("name,email,phone,status\n"+rows).encode(),file_name="too-many.csv")
+
+    def test_supplier_import_screen_completes_preview_and_commit_workflow(self):
+        self.client.force_login(self.user)
+        upload=SimpleUploadedFile("supplier-list.csv",b"name,email,phone,status\nImported supplier,supply@example.test,555,active\n",content_type="text/csv")
+        response=self.client.post(reverse("supplier_import"),{"file":upload})
+        self.assertEqual(response.status_code,302)
+        batch=PartyImportBatch.objects.get(organization=self.org,kind=Party.Kind.SUPPLIER)
+        self.assertRedirects(response,reverse("party_import_detail",args=(batch.pk,)))
+        self.assertContains(self.client.get(reverse("party_import_detail",args=(batch.pk,))),"Imported supplier")
+        response=self.client.post(reverse("party_import_commit",args=(batch.pk,)))
+        self.assertRedirects(response,reverse("party_import_detail",args=(batch.pk,)))
+        self.assertContains(self.client.get(reverse("party_import_detail",args=(batch.pk,))),"Import completed")
+        self.assertTrue(Party.objects.filter(organization=self.org,kind=Party.Kind.SUPPLIER,name="Imported supplier").exists())
+
+    def test_contact_import_upload_rejects_files_over_five_megabytes_before_parsing(self):
+        from .party_imports import MAX_PARTY_IMPORT_BYTES
+        self.client.force_login(self.user)
+        content=b"name,email,phone,status\n"+b"x"*(MAX_PARTY_IMPORT_BYTES)
+        upload=SimpleUploadedFile("oversized.csv",content,content_type="text/csv")
+        response=self.client.post(reverse("customer_import"),{"file":upload})
+        self.assertEqual(response.status_code,200)
+        self.assertContains(response,"no larger than 5 MB")
+        self.assertFalse(PartyImportBatch.objects.exists())
+
     def test_reorder_suggestion_prefills_a_reviewable_draft_purchase_order(self):
         from inventory.models import ReorderRule
         self.client.force_login(self.user)
@@ -523,6 +599,23 @@ class CommerceConcurrencyTests(TransactionTestCase):
         self.location=StockLocation.objects.create(organization=self.org,name="Main",code="MAIN")
         self.customer=Party.objects.create(organization=self.org,kind=Party.Kind.CUSTOMER,name="Customer")
         apply_stock_transaction(organization=self.org,actor=self.user,product_id=self.product.pk,kind="receive",changes=[(self.location,Decimal("5"))],reason="Opening",idempotency_key=uuid.uuid4())
+    def test_concurrent_contact_imports_cannot_create_case_variant_duplicates(self):
+        content=b"name,email,phone,status\nConcurrent supplier,,,active\n"
+        batches=[create_party_import_preview(organization=self.org,actor=self.user,kind=Party.Kind.SUPPLIER,content=content,file_name=f"batch-{index}.csv") for index in range(2)]
+        barrier=Barrier(2)
+        def commit(batch):
+            try:
+                barrier.wait(timeout=10)
+                commit_party_import(organization=self.org,actor=self.user,batch_id=batch.pk)
+                return True
+            except CommerceError:
+                return False
+            finally:
+                connections.close_all()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes=list(pool.map(commit,batches))
+        self.assertEqual(outcomes.count(True),1)
+        self.assertEqual(Party.objects.filter(organization=self.org,kind=Party.Kind.SUPPLIER,name__iexact="Concurrent supplier").count(),1)
     def test_concurrent_orders_cannot_reserve_more_than_stock(self):
         barrier=Barrier(2)
         def reserve(_):
