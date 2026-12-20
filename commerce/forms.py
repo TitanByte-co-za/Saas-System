@@ -131,16 +131,16 @@ class PurchaseOrderForm(forms.Form):
             lines.append((product.pk,quantity))
         if len({line[0] for line in lines})!=len(lines): self.add_error(None,"Each product can appear only once per purchase order.")
         if cleaned.get("suggestion_token"):
-            from .services import CommerceError, load_reorder_suggestion
+            from .services import CommerceError, load_reorder_suggestions
             try:
-                snapshot=load_reorder_suggestion(cleaned["suggestion_token"],self.organization)
+                snapshots=load_reorder_suggestions(cleaned["suggestion_token"],self.organization)
             except CommerceError as exc:
                 self.add_error(None,str(exc))
             else:
-                if cleaned.get("location") and cleaned["location"].pk!=snapshot["location"]:
+                if cleaned.get("location") and cleaned["location"].pk!=snapshots[0]["location"]:
                     self.add_error("location","The assisted reorder suggestion is for another location.")
-                if not any(product_id==snapshot["product"] and quantity==snapshot["quantity"] for product_id,quantity in lines):
-                    self.add_error(None,"Keep the suggested product and quantity, or start a regular purchase order without this suggestion.")
+                if any(not any(product_id==snapshot["product"] and quantity==snapshot["quantity"] for product_id,quantity in lines) for snapshot in snapshots):
+                    self.add_error(None,"Keep every suggested product and quantity, or start a regular purchase order without these suggestions.")
         if lines: cleaned["lines"]=lines
         elif not self.errors: self.add_error(None,"Add at least one product line.")
         return cleaned

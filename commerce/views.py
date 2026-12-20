@@ -221,6 +221,19 @@ def purchase_order_list(request):
     return render(request,"commerce/purchase_order_list.html",{"orders":orders})
 
 @membership_required(WRITE_ROLES)
+@require_POST
+def purchase_order_from_suggestions(request):
+    from urllib.parse import urlencode
+    from django.urls import reverse
+    from .services import build_reorder_bundle
+    try:
+        token=build_reorder_bundle(request.POST.getlist("suggestion_tokens"),request.membership.organization)
+    except CommerceError as exc:
+        messages.error(request,str(exc))
+        return redirect("reorder_list")
+    return redirect(f"{reverse('purchase_order_create')}?{urlencode({'suggestion':token})}")
+
+@membership_required(WRITE_ROLES)
 @require_http_methods(["GET","POST"])
 def purchase_order_create(request):
     org=request.membership.organization
@@ -229,16 +242,21 @@ def purchase_order_create(request):
     if token and request.method=="GET":
         from .services import load_reorder_suggestion
         try:
-            snapshot=load_reorder_suggestion(token,org)
+            from .services import load_reorder_suggestions
+            snapshots=load_reorder_suggestions(token,org)
         except CommerceError as exc:
             messages.warning(request,str(exc))
         else:
-            initial.update({"product":snapshot["product"],"location":snapshot["location"],"quantity":snapshot["quantity"]})
+            initial["location"]=snapshots[0]["location"]
+            for index,snapshot in enumerate(snapshots, start=1):
+                suffix="" if index==1 else f"_{index}"
+                initial[f"product{suffix}"]=snapshot["product"]
+                initial[f"quantity{suffix}"]=snapshot["quantity"]
             from .models import ProductSupplierPreference
-            preferred=ProductSupplierPreference.objects.filter(product_id=snapshot["product"],product__organization=org,
-                supplier__kind=Party.Kind.SUPPLIER,supplier__is_archived=False).values_list("supplier_id",flat=True).first()
-            if preferred:
-                initial["supplier"]=preferred
+            preferred=list(ProductSupplierPreference.objects.filter(product_id__in=[item["product"] for item in snapshots],product__organization=org,
+                supplier__kind=Party.Kind.SUPPLIER,supplier__is_archived=False).values_list("supplier_id",flat=True).distinct())
+            if len(preferred)==1:
+                initial["supplier"]=preferred[0]
     form=PurchaseOrderForm(request.POST or None,organization=org,initial=initial)
     if request.method=="POST" and form.is_valid():
         d=form.cleaned_data

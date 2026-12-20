@@ -27,7 +27,7 @@ urlpatterns = [
  path("quotes/",views.quote_list,name="quote_list"),path("quotes/new/",views.quote_create,name="quote_create"),
  path("quotes/<int:quote_id>/accept/",views.quote_accept,name="quote_accept"),path("quotes/<int:quote_id>/convert/",views.quote_convert,name="quote_convert"),
  path("quotes/<int:quote_id>/sent/",views.quote_mark_sent,name="quote_mark_sent"),
- path("purchases/",views.purchase_order_list,name="purchase_order_list"),path("purchases/new/",views.purchase_order_create,name="purchase_order_create"),
+ path("purchases/",views.purchase_order_list,name="purchase_order_list"),path("purchases/from-suggestions/",views.purchase_order_from_suggestions,name="purchase_order_from_suggestions"),path("purchases/new/",views.purchase_order_create,name="purchase_order_create"),
  path("purchases/<int:order_id>/approve/",views.purchase_order_approve,name="purchase_order_approve"),path("purchases/<int:order_id>/lines/<int:line_id>/receive/",views.purchase_order_receive,name="purchase_order_receive"),
  path("purchases/<int:order_id>/receive/",views.purchase_order_receive_bulk,name="purchase_order_receive_bulk"),
 ]

@@ -141,21 +141,53 @@ def dispatch_order(*,organization,actor,order,idempotency_key,quantities):
         order.status=SalesOrder.Status.COMPLETE; order.save(update_fields=["status"])
     return completed
 
-def load_reorder_suggestion(token, organization):
+def _parse_reorder_item(data):
+    snapshot={
+        "rule":int(data["rule"]), "product":int(data["product"]), "location":int(data["location"]),
+        "quantity":Decimal(data["quantity"]), "position":Decimal(data["position"]),
+    }
+    if any(snapshot[key]<=0 for key in ("rule","product","location")) or snapshot["quantity"]<=0 or not snapshot["quantity"].is_finite() or not snapshot["position"].is_finite():
+        raise ValueError
+    return snapshot
+
+def load_reorder_suggestions(token, organization):
     try:
         data=signing.loads(token,salt="stocksystem.reorder-suggestion",max_age=3600)
-        snapshot={
-            "organization":int(data["organization"]), "rule":int(data["rule"]),
-            "product":int(data["product"]), "location":int(data["location"]),
-            "quantity":Decimal(data["quantity"]), "position":Decimal(data["position"]),
-        }
-        if any(snapshot[key]<=0 for key in ("organization","rule","product","location")) or not snapshot["quantity"].is_finite() or not snapshot["position"].is_finite():
+        org_id=int(data["organization"])
+        items=[_parse_reorder_item(item) for item in data["items"]] if "items" in data else [_parse_reorder_item(data)]
+        if len(items)<1 or len(items)>5 or len({item["rule"] for item in items})!=len(items) or len({item["product"] for item in items})!=len(items):
             raise ValueError
     except (signing.BadSignature,signing.SignatureExpired,KeyError,TypeError,ValueError,InvalidOperation,OverflowError) as error:
         raise CommerceError("This replenishment link is invalid or expired. Return to Replenishment and create a fresh draft.") from error
-    if snapshot["organization"]!=organization.pk:
+    if org_id!=organization.pk:
         raise CommerceError("This replenishment suggestion belongs to another workspace.")
-    return snapshot
+    if len({item["location"] for item in items})!=1:
+        raise CommerceError("All assisted purchase lines must use one stock location.")
+    return items
+
+def load_reorder_suggestion(token, organization):
+    items=load_reorder_suggestions(token,organization)
+    if len(items)!=1:
+        raise CommerceError("This link contains several replenishment suggestions. Create the assisted draft from all selected lines.")
+    return {"organization":organization.pk,**items[0]}
+
+def build_reorder_bundle(tokens, organization):
+    if not 1<=len(tokens)<=5:
+        raise CommerceError("Select between one and five replenishment suggestions.")
+    items=[load_reorder_suggestion(token,organization) for token in tokens]
+    if len({item["rule"] for item in items})!=len(items) or len({item["product"] for item in items})!=len(items):
+        raise CommerceError("Each product can appear only once in an assisted purchase order.")
+    if len({item["location"] for item in items})!=1:
+        raise CommerceError("Choose suggestions for one stock location at a time.")
+    live={entry["rule"].pk:entry for entry in reorder_recommendations(organization)}
+    for item in items:
+        current=live.get(item["rule"])
+        if current is None or current["suggested_quantity"]!=item["quantity"] or current["inventory_position"]!=item["position"]:
+            raise CommerceError("Stock changed after these suggestions were shown. Refresh Replenishment and try again.")
+    return signing.dumps({"organization":organization.pk,"location":items[0]["location"],"items":[
+        {"rule":item["rule"],"product":item["product"],"location":item["location"],"quantity":str(item["quantity"]),"position":str(item["position"])}
+        for item in items
+    ]},salt="stocksystem.reorder-suggestion",compress=True)
 
 @transaction.atomic
 def approve_purchase_order(*,organization,actor,order):
@@ -194,19 +226,26 @@ def create_purchase_order(*,organization,actor,supplier,location,lines,suggestio
     _authorize(organization,actor)
     if supplier.organization_id!=organization.id or supplier.kind!=Party.Kind.SUPPLIER or supplier.is_archived or location.organization_id!=organization.id or not location.is_active or not lines:
         raise CommerceError("A purchase order needs an active supplier, location, and at least one line.")
-    snapshot=load_reorder_suggestion(suggestion_token,organization) if suggestion_token else None
-    suggested_rule=None
-    if snapshot:
+    suggestions=load_reorder_suggestions(suggestion_token,organization) if suggestion_token else []
+    suggestions_by_product={item["product"]:item for item in suggestions}
+    if suggestions:
         from inventory.models import ReorderRule
-        suggested_rule=ReorderRule.objects.select_for_update().filter(
-            pk=snapshot["rule"],organization=organization,is_enabled=True,
-            product_id=snapshot["product"],location_id=snapshot["location"],
-        ).first()
-        if suggested_rule is None or location.pk!=snapshot["location"]:
-            raise CommerceError("The product, location, or reorder rule no longer matches this suggestion.")
-        current={entry["rule"].pk:entry for entry in reorder_recommendations(organization)}.get(suggested_rule.pk)
-        if current is None or current["suggested_quantity"]!=snapshot["quantity"] or current["inventory_position"]!=snapshot["position"]:
-            raise CommerceError("Stock changed after this suggestion was shown. Return to Replenishment and prepare a fresh draft.")
+        rules={rule.pk:rule for rule in ReorderRule.objects.select_for_update().filter(
+            pk__in=[item["rule"] for item in suggestions],organization=organization,is_enabled=True,
+        ).order_by("pk")}
+        if len(rules)!=len(suggestions) or location.pk!=suggestions[0]["location"]:
+            raise CommerceError("A product, location, or reorder rule no longer matches these suggestions.")
+        for item in suggestions:
+            rule=rules[item["rule"]]
+            if rule.product_id!=item["product"] or rule.location_id!=item["location"]:
+                raise CommerceError("A product, location, or reorder rule no longer matches these suggestions.")
+        live={entry["rule"].pk:entry for entry in reorder_recommendations(organization)}
+        for item in suggestions:
+            current=live.get(item["rule"])
+            if current is None or current["suggested_quantity"]!=item["quantity"] or current["inventory_position"]!=item["position"]:
+                if len(suggestions)==1:
+                    raise CommerceError("Stock changed after this suggestion was shown. Return to Replenishment and prepare a fresh draft.")
+                raise CommerceError("Stock changed after these suggestions were shown. Return to Replenishment and prepare a fresh draft.")
     order=PurchaseOrder.objects.create(organization=organization,supplier=supplier,location=location,created_by=actor)
     seen=set()
     for product_id,raw_quantity in lines:
@@ -214,16 +253,17 @@ def create_purchase_order(*,organization,actor,supplier,location,lines,suggestio
         if not product or product_id in seen or q<=0:
             raise CommerceError("Purchase order line is invalid.")
         seen.add(product_id)
-        if snapshot and product.pk==snapshot["product"] and q!=snapshot["quantity"]:
+        item=suggestions_by_product.get(product.pk)
+        if item and q!=item["quantity"]:
             raise CommerceError("Assisted purchase quantity must match the signed replenishment suggestion. Create a regular draft to choose another amount.")
         PurchaseOrderLine.objects.create(
             order=order,product=product,description=product.name[:240],quantity=q,
-            reorder_rule=suggested_rule if snapshot and product.pk==snapshot["product"] else None,
-            suggested_quantity=snapshot["quantity"] if snapshot and product.pk==snapshot["product"] else None,
-            suggested_position=snapshot["position"] if snapshot and product.pk==snapshot["product"] else None,
+            reorder_rule=rules[item["rule"]] if item else None,
+            suggested_quantity=item["quantity"] if item else None,
+            suggested_position=item["position"] if item else None,
         )
-    if snapshot and snapshot["product"] not in seen:
-        raise CommerceError("Assisted draft must include the suggested product.")
+    if not set(suggestions_by_product).issubset(seen):
+        raise CommerceError("Assisted draft must include every selected suggested product.")
     return order
 
 @transaction.atomic

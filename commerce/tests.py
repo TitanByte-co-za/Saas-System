@@ -2,6 +2,7 @@ import uuid
 from decimal import Decimal
 import csv
 import io
+from urllib.parse import parse_qs, urlsplit
 from django.contrib.auth.models import User
 from django.core import signing
 from django.core.exceptions import ValidationError
@@ -325,6 +326,38 @@ class CommerceWorkflowTests(TestCase):
         self.assertEqual(line.suggested_quantity,suggestion["suggested_quantity"])
         self.assertEqual(line.suggested_position,suggestion["inventory_position"])
         self.assertEqual(line.order.status,PurchaseOrder.Status.DRAFT)
+
+    def test_selected_reorder_suggestions_prefill_one_multi_line_draft(self):
+        from inventory.models import ReorderRule
+        self.client.force_login(self.user)
+        other_product=create_product(organization=self.org,actor=self.user,category=self.product.category,name="Second stocked part")
+        ReorderRule.objects.create(organization=self.org,product=self.product,location=self.location,reorder_point=11,target_level=15)
+        ReorderRule.objects.create(organization=self.org,product=other_product,location=self.location,reorder_point=1,target_level=4)
+        page=self.client.get(reverse("reorder_list"))
+        self.assertEqual(len(page.context["recommendations"]),2)
+        suggestions=page.context["recommendations"]
+        response=self.client.post(reverse("purchase_order_from_suggestions"),{
+            "suggestion_tokens":[item["suggestion_token"] for item in suggestions],
+        })
+        self.assertEqual(response.status_code,302)
+        self.assertIn(reverse("purchase_order_create"),response.url)
+        token=parse_qs(urlsplit(response.url).query)["suggestion"][0]
+        response=self.client.get(reverse("purchase_order_create"),{"suggestion":token})
+        self.assertEqual(response.status_code,200)
+        self.assertEqual(response.context["form"]["product"].value(),self.product.pk)
+        self.assertEqual(response.context["form"]["product_2"].value(),other_product.pk)
+        self.assertEqual(response.context["form"]["quantity"].value(),suggestions[0]["suggested_quantity"])
+        response=self.client.post(reverse("purchase_order_create"),{
+            "supplier":self.supplier.pk,"location":self.location.pk,
+            "product":self.product.pk,"quantity":str(suggestions[0]["suggested_quantity"]),
+            "product_2":other_product.pk,"quantity_2":str(suggestions[1]["suggested_quantity"]),
+            "suggestion_token":token,
+        })
+        self.assertEqual(response.status_code,302)
+        order=PurchaseOrder.objects.get()
+        lines=list(order.lines.order_by("product_id"))
+        self.assertEqual(len(lines),2)
+        self.assertEqual({line.reorder_rule_id for line in lines},{item["rule"].pk for item in suggestions})
 
     def test_preferred_supplier_rejects_cross_tenant_or_customer_party(self):
         foreign=Organization.objects.create(name="Other supplier tenant")
