@@ -342,7 +342,8 @@ def _validate_records(organization, records, row_numbers=None):
 def _preserve_existing_code_resolutions(validated, rows):
     """Keep explicit exact-code choices when an unchanged preview is rechecked."""
     for prior,result in zip(rows,validated):
-        if prior.data.get("resolution")!="existing_opening_stock":
+        resolution=prior.data.get("resolution")
+        if resolution not in {"existing_opening_stock","existing_opening_stock_and_supplier_codes"}:
             continue
         old_match=prior.data.get("matched_product") or {}
         match=result["data"].get("matched_product") or {}
@@ -354,7 +355,12 @@ def _preserve_existing_code_resolutions(validated, rows):
         catalogue_fields=("product_name","category_id","alternate_codes","unit","description","is_archived")
         if any(prior.data.get(field)!=result["data"].get(field) for field in catalogue_fields):
             continue
-        result["data"]["resolution"]="existing_opening_stock"
+        if resolution=="existing_opening_stock_and_supplier_codes":
+            prior_refs={(item.get("supplier_id"),item.get("code")) for item in prior.data.get("supplier_codes",[])}
+            current_refs={(item.get("supplier_id"),item.get("code")) for item in result["data"].get("supplier_codes",[])}
+            if prior_refs!=current_refs or not current_refs:
+                continue
+        result["data"]["resolution"]=resolution
         collision=f"Stock code {code} is already used; review it instead of merging products."
         result["errors"]=[error for error in result["errors"] if error!=collision]
     return validated
@@ -375,8 +381,8 @@ def preview_import(*, organization, actor, uploaded_file, column_mapping=None):
     return batch
 
 @transaction.atomic
-def use_existing_import_product(*, organization, actor, batch_id, row_id):
-    """Explicitly direct an exact existing-code group to receive opening stock only."""
+def use_existing_import_product(*, organization, actor, batch_id, row_id, apply_supplier_codes=False):
+    """Direct an exact code group to an existing product and optionally apply mapped supplier codes."""
     roles = (Membership.Role.OWNER, Membership.Role.ADMIN, Membership.Role.MANAGER)
     if not Membership.objects.filter(organization=organization, user=actor, is_active=True, role__in=roles).exists():
         raise ImportValidationError("An active catalog manager membership is required.")
@@ -403,13 +409,49 @@ def use_existing_import_product(*, organization, actor, batch_id, row_id):
     for row in group_rows:
         if row.data.get("stock_code") != code or not any(error == collision for error in row.errors):
             raise ImportValidationError("This row group is not an exact existing-code conflict. Correct it or upload a fresh preview.")
+        if apply_supplier_codes and (not row.data.get("supplier_codes") or row.data.get("supplier_codes")!=target.data.get("supplier_codes") or row.errors!=[collision]):
+            raise ImportValidationError("Resolve every supplier-code validation error before applying references to the existing product.")
     for row in group_rows:
-        row.data["resolution"] = "existing_opening_stock"
+        row.data["resolution"] = "existing_opening_stock_and_supplier_codes" if apply_supplier_codes else "existing_opening_stock"
         row.data["matched_product"] = {"id": product.pk, "name": product.name,
             "primary_code": product.primary_code, "category": product.category.name, "is_archived": False}
         row.errors = [error for error in row.errors if error != collision]
     ImportRow.objects.bulk_update(group_rows, ("data", "errors"))
     return target
+
+
+def _apply_supplier_codes_to_existing_import_product(*,organization,product_id,supplier_codes):
+    """Attach reviewed codes without taking UPDATE locks in reverse of stock ledger order."""
+    from catalog.models import Product
+    from commerce.models import Party, SupplierProductCode
+    product=Product.objects.filter(organization=organization,pk=product_id,is_archived=False).first()
+    if product is None:
+        raise ImportValidationError("The matched product was archived after review. Refresh the import preview.")
+    supplier_ids={item["supplier_id"] for item in supplier_codes}
+    suppliers={item.pk:item for item in Party.objects.select_for_update(of=("self",)).filter(
+        organization=organization,pk__in=supplier_ids,kind=Party.Kind.SUPPLIER,is_archived=False).order_by("pk")}
+    if suppliers.keys()!=supplier_ids:
+        raise ImportValidationError("A supplier changed or was archived after preview. Refresh the import to review the conflict.")
+    existing={(item.supplier_id,item.code):item.product_id for item in SupplierProductCode.objects.filter(
+        organization=organization,supplier_id__in=supplier_ids,code__in={entry["code"] for entry in supplier_codes})}
+    additions=[]
+    for item in supplier_codes:
+        pair=(item["supplier_id"],item["code"])
+        current_product_id=existing.get(pair)
+        if current_product_id==product_id:
+            continue
+        if current_product_id is not None:
+            raise ImportValidationError("A supplier code was assigned to another product after preview. Refresh the import to review the conflict.")
+        additions.append(SupplierProductCode(organization=organization,supplier=suppliers[item["supplier_id"]],product=product,code=item["code"]))
+    if not additions:
+        return
+    try:
+        with transaction.atomic():
+            for item in additions:
+                item.full_clean()
+                item.save()
+    except (IntegrityError,ValidationError) as error:
+        raise ImportValidationError("A supplier code changed after preview. Refresh the import to review the conflict.") from error
 
 @transaction.atomic
 def commit_import(*, organization, actor, batch_id):
@@ -437,7 +479,7 @@ def commit_import(*, organization, actor, batch_id):
         groups.setdefault(row.data["group_key"], []).append(row)
     for group_rows in groups.values():
         data = group_rows[0].data
-        if data.get("resolution") == "existing_opening_stock":
+        if data.get("resolution") in {"existing_opening_stock","existing_opening_stock_and_supplier_codes"}:
             product_id = data.get("matched_product", {}).get("id")
             from catalog.models import Product
             product = Product.objects.filter(organization=organization, pk=product_id, is_archived=False).first()
@@ -470,7 +512,10 @@ def commit_import(*, organization, actor, batch_id):
                 raise ImportValidationError("A stock location changed after preview. Upload the file again for a fresh preview.")
             if quantity > 0:
                 apply_stock_transaction(organization=organization, actor=actor, product_id=product.pk, kind=StockTransaction.Kind.RECEIVE, changes=[(location, quantity)], reason=f"Opening stock import: {batch.original_filename}"[:240], idempotency_key=uuid.uuid5(batch.pk, str(row.row_number)))
-        if data["is_archived"] and data.get("resolution") != "existing_opening_stock":
+        if data.get("resolution")=="existing_opening_stock_and_supplier_codes":
+            _apply_supplier_codes_to_existing_import_product(organization=organization,product_id=product.pk,
+                supplier_codes=data.get("supplier_codes",[]))
+        if data["is_archived"] and data.get("resolution") not in {"existing_opening_stock","existing_opening_stock_and_supplier_codes"}:
             product.is_archived = True
             product.save(update_fields=("is_archived", "updated_at"))
     batch.status = ImportBatch.Status.COMPLETED

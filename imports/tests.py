@@ -6,15 +6,18 @@ from decimal import Decimal
 from openpyxl import Workbook
 from django.contrib.auth.models import User
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.test import TestCase
+from django.test import TestCase, TransactionTestCase, skipUnlessDBFeature
 from django.urls import reverse
+from django.db import close_old_connections
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from accounts.models import Membership, Organization
 from catalog.models import Category, Product, ProductCode, StockLocation
 from catalog.services import create_product
 from inventory.models import StockBalance, StockTransaction
 from inventory.services import apply_stock_transaction
 from .models import ImportBatch
-from .services import ImportValidationError, csv_safe, correct_import_row, use_existing_import_product
+from .services import ImportValidationError, csv_safe, correct_import_row, use_existing_import_product, preview_import, commit_import
 
 class ProductImportTests(TestCase):
     def setUp(self):
@@ -459,6 +462,74 @@ class ProductImportTests(TestCase):
         self.assertEqual(list(existing.supplier_codes.values_list("code", flat=True)), ["EXIST-VENDOR"])
         self.assertContains(self.client.get(reverse("import_detail", args=(batch.pk,))), "Supplier references in this row are ignored")
 
+    def test_explicit_existing_product_resolution_can_add_supplier_codes_and_opening_stock(self):
+        from commerce.models import Party, SupplierProductCode
+        category=Category.objects.get(organization=self.organization,name="Filters")
+        existing=create_product(organization=self.organization,actor=self.user,category=category,name="Current item",existing_code="EXISTMAP1")
+        supplier=Party.objects.create(organization=self.organization,kind=Party.Kind.SUPPLIER,name="Map supplier")
+        SupplierProductCode.objects.create(organization=self.organization,supplier=supplier,product=existing,code="OLD-MAP")
+        self.upload_csv('product_name,category,stock_code,supplier_codes,location_code,quantity\nImported name,Filters,EXISTMAP1,"[{""supplier"":""Map supplier"",""code"":""NEW-MAP""}]",MAIN,3\n')
+        batch=ImportBatch.objects.get(organization=self.organization)
+        row=batch.rows.get()
+        self.assertEqual(row.errors,["Stock code EXISTMAP1 is already used; review it instead of merging products."])
+        self.assertContains(self.client.get(reverse("import_detail",args=(batch.pk,))),"Use existing product and add supplier references")
+        response=self.client.post(reverse("import_use_existing",args=(batch.pk,row.pk)),{"apply_supplier_codes":"1"})
+        self.assertEqual(response.status_code,302)
+        row.refresh_from_db()
+        self.assertEqual(row.data["resolution"],"existing_opening_stock_and_supplier_codes")
+        self.assertFalse(row.errors)
+        self.assertEqual(set(existing.supplier_codes.values_list("code",flat=True)),{"OLD-MAP"})
+        self.client.post(reverse("import_revalidate",args=(batch.pk,)))
+        row.refresh_from_db()
+        self.assertEqual(row.data["resolution"],"existing_opening_stock_and_supplier_codes")
+        self.assertFalse(row.errors)
+        detail=self.client.get(reverse("import_detail",args=(batch.pk,)))
+        self.assertContains(detail,"Opening stock and the listed supplier references will be added")
+        self.assertNotContains(detail,"<span class=\"tag\">Ready</span>",html=True)
+        response=self.client.post(reverse("import_commit",args=(batch.pk,)))
+        self.assertEqual(response.status_code,302)
+        existing.refresh_from_db()
+        self.assertEqual(existing.name,"Current item")
+        self.assertEqual(set(existing.codes.values_list("code",flat=True)),{"EXISTMAP1"})
+        self.assertEqual(set(existing.supplier_codes.values_list("code",flat=True)),{"OLD-MAP","NEW-MAP"})
+        self.assertEqual(StockBalance.objects.get(product=existing).on_hand,Decimal("3.000"))
+
+    def test_existing_supplier_code_application_rejects_other_validation_errors(self):
+        category=Category.objects.get(organization=self.organization,name="Filters")
+        existing=create_product(organization=self.organization,actor=self.user,category=category,name="Current item",existing_code="EXISTMAP2")
+        self.upload_csv('product_name,category,stock_code,supplier_codes,location_code,quantity\nImported name,Filters,EXISTMAP2,"[{""supplier"":""Unknown supplier"",""code"":""NEW-MAP""}]",MAIN,3\n')
+        batch=ImportBatch.objects.get(organization=self.organization)
+        row=batch.rows.get()
+        response=self.client.post(reverse("import_use_existing",args=(batch.pk,row.pk)),{"apply_supplier_codes":"1"})
+        self.assertEqual(response.status_code,302)
+        row.refresh_from_db()
+        self.assertEqual(row.data["resolution"],"create")
+        self.assertTrue(row.errors)
+        self.assertFalse(existing.supplier_codes.exists())
+        self.assertFalse(StockBalance.objects.filter(product=existing).exists())
+
+    def test_existing_supplier_code_commit_race_rolls_back_opening_stock_atomically(self):
+        from commerce.models import Party, SupplierProductCode
+        category=Category.objects.get(organization=self.organization,name="Filters")
+        existing=create_product(organization=self.organization,actor=self.user,category=category,name="Matched item",existing_code="EXISTMAP3")
+        other=create_product(organization=self.organization,actor=self.user,category=category,name="Other item",existing_code="OTHERMAP3")
+        supplier=Party.objects.create(organization=self.organization,kind=Party.Kind.SUPPLIER,name="Race supplier")
+        self.upload_csv('product_name,category,stock_code,supplier_codes,location_code,quantity\nNew product,Filters,NEWMAP3,,MAIN,2\nImported name,Filters,EXISTMAP3,"[{""supplier"":""Race supplier"",""code"":""RACE-MAP""}]",MAIN,3\n')
+        batch=ImportBatch.objects.get(organization=self.organization)
+        row=batch.rows.order_by("row_number").last()
+        self.client.post(reverse("import_use_existing",args=(batch.pk,row.pk)),{"apply_supplier_codes":"1"})
+        row.refresh_from_db()
+        self.assertFalse(row.errors)
+        SupplierProductCode.objects.create(organization=self.organization,supplier=supplier,product=other,code="RACE-MAP")
+        response=self.client.post(reverse("import_commit",args=(batch.pk,)))
+        self.assertEqual(response.status_code,302)
+        batch.refresh_from_db()
+        self.assertEqual(batch.status,ImportBatch.Status.PREVIEW)
+        self.assertFalse(StockBalance.objects.filter(product=existing).exists())
+        self.assertFalse(ProductCode.objects.filter(organization=self.organization,code="NEWMAP3").exists())
+        self.assertFalse(StockBalance.objects.filter(organization=self.organization).exists())
+        self.assertEqual(list(existing.supplier_codes.values_list("code",flat=True)),[])
+
     def test_multi_location_export_round_trips_as_one_product(self):
         category = Category.objects.get(organization=self.organization, name="Filters")
         product = create_product(
@@ -500,3 +571,48 @@ class ProductImportTests(TestCase):
         self.assertTrue(batch.rows.get(row_number=3).errors)
         self.client.post(reverse("import_commit", args=(batch.pk,)))
         self.assertFalse(Product.objects.filter(organization=self.organization).exists())
+
+
+class ExistingSupplierImportConcurrencyTests(TransactionTestCase):
+    reset_sequences=True
+
+    @skipUnlessDBFeature("has_select_for_update")
+    def test_concurrent_batches_cannot_assign_one_supplier_code_to_two_products(self):
+        from commerce.models import Party, SupplierProductCode
+        user=User.objects.create_user(username="import-concurrent-owner",password="test-pass-12345")
+        organization=Organization.objects.create(name="Import supplier concurrency")
+        Membership.objects.create(user=user,organization=organization,role=Membership.Role.OWNER)
+        category=Category.objects.create(organization=organization,name="Parts",code_prefix="PAR")
+        StockLocation.objects.create(organization=organization,name="Main",code="MAIN")
+        supplier=Party.objects.create(organization=organization,kind=Party.Kind.SUPPLIER,name="Shared supplier")
+        first=create_product(organization=organization,actor=user,category=category,name="First item",existing_code="IMPORT-RACE-1")
+        second=create_product(organization=organization,actor=user,category=category,name="Second item",existing_code="IMPORT-RACE-2")
+        batches=[]
+        for product,name in ((first,"First item"),(second,"Second item")):
+            content=(f'product_name,category,stock_code,supplier_codes,location_code,quantity\n{name},Parts,{product.primary_code},'
+                f'"[{{""supplier"":""Shared supplier"",""code"":""SAME-IMPORT-CODE""}}]",MAIN,2\n').encode()
+            batch=preview_import(organization=organization,actor=user,
+                uploaded_file=SimpleUploadedFile(f"{name}.csv",content,content_type="text/csv"))
+            row=batch.rows.get()
+            self.assertTrue(row.errors)
+            use_existing_import_product(organization=organization,actor=user,batch_id=batch.pk,row_id=row.pk,apply_supplier_codes=True)
+            batches.append(batch.pk)
+
+        start=Barrier(2)
+        def run(batch_id):
+            close_old_connections()
+            try:
+                start.wait(timeout=10)
+                try:
+                    commit_import(organization=organization,actor=user,batch_id=batch_id)
+                    return "committed"
+                except ImportValidationError:
+                    return "conflict"
+            finally:
+                close_old_connections()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results=list(pool.map(run,batches))
+        self.assertEqual(sorted(results),["committed","conflict"])
+        self.assertEqual(SupplierProductCode.objects.filter(organization=organization,supplier=supplier,code="SAME-IMPORT-CODE").count(),1)
+        self.assertEqual(StockBalance.objects.filter(organization=organization).count(),1)

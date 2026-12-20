@@ -79,12 +79,17 @@ def import_row_edit(request, batch_id, row_id):
 @membership_required(WRITE_ROLES)
 @require_POST
 def import_use_existing(request, batch_id, row_id):
+    apply_supplier_codes=request.POST.get("apply_supplier_codes")=="1"
     try:
-        use_existing_import_product(organization=request.membership.organization, actor=request.user, batch_id=batch_id, row_id=row_id)
+        use_existing_import_product(organization=request.membership.organization, actor=request.user, batch_id=batch_id, row_id=row_id,
+            apply_supplier_codes=apply_supplier_codes)
     except ImportValidationError as error:
         messages.error(request, str(error))
     else:
-        messages.success(request, "Rows linked to that exact code will add opening stock only. Product details and codes will not be changed.")
+        if apply_supplier_codes:
+            messages.success(request,"Rows linked to that exact product will add the reviewed supplier references and opening stock. Other product details and codes will not be changed.")
+        else:
+            messages.success(request, "Rows linked to that exact code will add opening stock only. Product details and codes will not be changed.")
     return redirect("import_detail", batch_id=batch_id)
 
 @membership_required(WRITE_ROLES)
