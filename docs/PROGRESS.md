@@ -68,9 +68,9 @@ Repository started with a README only. Product docs were inspected and are prese
 
 ## Not implemented / known blockers
 
-- Invoices, payments, tax/currency configuration, full commercial document snapshots/numbering, accounting reports, forecasts and scheduled alert delivery, subscriptions, integrations, supplier returns, QR/label generation, and advanced modules. Stocktaking is currently single-location and has no offline workflow. Customer returns cover physical goods and inspected restock only; they do not issue refunds, credits, or replacement sales.
-- Quote, purchase and sales entry support up to five distinct product lines. Reorder suggestions are rule-based snapshots, not forecasts or scheduled alerts. No quote/PO PDF or customer communication is implemented.
-- Import currently assumes fixed/common column headers, requires categories and locations to exist, and supports at most 500 rows/5 MB. It is not a general-purpose migration or field-mapping engine.
+- Invoices, payments, tax/currency configuration, full commercial document snapshots/numbering, accounting reports, forecasts and scheduled alert delivery, subscriptions, integrations, supplier returns, QR/label generation, and advanced modules. Stocktaking is currently single-location; physical counts can be captured offline through a downloaded CSV worksheet, but there is no native offline-first app workflow. Customer returns cover physical goods and inspected restock only; they do not issue refunds, credits, or replacement sales.
+- Quote, purchase and sales entry support up to five distinct product lines. Reorder suggestions are rule-based snapshots, not forecasts or scheduled alerts. Purchase orders can be printed or saved as PDF from a browser; quote PDFs and automated customer/supplier communication are absent.
+- Import supports common headers and optional exact source-column mapping, requires categories and locations to exist, and supports at most 500 rows/5 MB. It is not a general-purpose migration or field-mapping engine.
 - SHA-LIA visual assets are not present; current styling is provisional.
 - Final stack, hosting, billing provider, prices, trial, tax rules, retention policy, and launch timing need owner/professional decisions.
 - PostgreSQL concurrency for stock issue and order reservation is tested, but production deployment, backup/restore, monitoring, accessibility audit, load test, and penetration review are not yet evidenced.
