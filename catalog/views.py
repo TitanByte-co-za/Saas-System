@@ -1,4 +1,5 @@
 from django.contrib import messages
+from django.core.exceptions import ValidationError
 from django.core.paginator import Paginator
 from django.db import IntegrityError
 from django.shortcuts import get_object_or_404, redirect, render
@@ -45,16 +46,25 @@ def category_create(request):
 @require_http_methods(["GET", "POST"])
 def product_create(request):
     form = ProductForm(request.POST or None, organization=request.membership.organization)
+    from commerce.forms import ProductSupplierPreferenceForm
+    supplier_form = ProductSupplierPreferenceForm(request.POST or None, organization=request.membership.organization)
     if request.method == "POST" and form.is_valid():
         data = form.cleaned_data
+        supplier_valid = supplier_form.is_valid()
+        if not supplier_valid:
+            return render(request, "catalog/product_form.html", {"form": form, "supplier_form": supplier_form})
         try:
-            product = create_product(organization=request.membership.organization, actor=request.user, category=data["category"], name=data["name"], existing_code=data["existing_code"], alternate_codes=data["alternate_codes"], unit=data["unit"], description=data["description"])
-        except (CodeConflict, IntegrityError) as error:
+            from django.db import transaction
+            from commerce.sourcing import set_preferred_supplier
+            with transaction.atomic():
+                product = create_product(organization=request.membership.organization, actor=request.user, category=data["category"], name=data["name"], existing_code=data["existing_code"], alternate_codes=data["alternate_codes"], unit=data["unit"], description=data["description"])
+                set_preferred_supplier(product=product,supplier=supplier_form.cleaned_data["preferred_supplier"],organization=request.membership.organization)
+        except (CodeConflict, IntegrityError, ValueError, ValidationError) as error:
             form.add_error(None, str(error))
         else:
             messages.success(request, f"{product.name} created with code {product.primary_code}.")
             return redirect("product_list")
-    return render(request, "catalog/product_form.html", {"form": form})
+    return render(request, "catalog/product_form.html", {"form": form, "supplier_form": supplier_form})
 
 @membership_required()
 def product_detail(request, product_id):
@@ -69,16 +79,25 @@ def product_edit(request, product_id):
     organization = request.membership.organization
     product = get_object_or_404(Product.objects.filter(organization=organization).prefetch_related("codes"), pk=product_id)
     form = ProductEditForm(request.POST or None, organization=organization, product=product)
+    from commerce.forms import ProductSupplierPreferenceForm
+    supplier_form = ProductSupplierPreferenceForm(request.POST or None, organization=organization, product=product)
     if request.method == "POST" and form.is_valid():
         data = form.cleaned_data
+        if not supplier_form.is_valid():
+            return render(request, "catalog/product_edit.html", {"form": form, "supplier_form": supplier_form, "product": product})
         try:
-            update_product(organization=organization, actor=request.user, product=product, category=data["category"], name=data["name"], alternate_codes=data["alternate_codes"], unit=data["unit"], description=data["description"])
-        except (CodeConflict, IntegrityError, ValueError) as error:
+            from django.db import transaction
+            from commerce.sourcing import set_preferred_supplier
+            with transaction.atomic():
+                update_product(organization=organization, actor=request.user, product=product, category=data["category"], name=data["name"], alternate_codes=data["alternate_codes"], unit=data["unit"], description=data["description"])
+                supplier=supplier_form.cleaned_data["preferred_supplier"]
+                set_preferred_supplier(product=product,supplier=supplier,organization=organization)
+        except (CodeConflict, IntegrityError, ValueError, ValidationError) as error:
             form.add_error(None, str(error))
         else:
             messages.success(request, "Product details saved. Its primary code remains unchanged.")
             return redirect("product_detail", product_id=product.pk)
-    return render(request, "catalog/product_edit.html", {"form": form, "product": product})
+    return render(request, "catalog/product_edit.html", {"form": form, "supplier_form": supplier_form, "product": product})
 
 @membership_required(WRITE_ROLES)
 @require_POST

@@ -18,6 +18,18 @@ class Party(models.Model):
         ordering=("name",)
         constraints=[models.UniqueConstraint(Lower("name"),"organization","kind",name="unique_party_name_per_kind_org")]
 
+class ProductSupplierPreference(models.Model):
+    """Optional tenant-safe preferred source for one catalogue product."""
+    product=models.OneToOneField(Product,on_delete=models.CASCADE,related_name="supplier_preference")
+    supplier=models.ForeignKey(Party,on_delete=models.PROTECT,related_name="preferred_products")
+    def clean(self):
+        from django.core.exceptions import ValidationError
+        if self.product_id and self.supplier_id:
+            product_org=Product.objects.filter(pk=self.product_id).values_list("organization_id",flat=True).first()
+            supplier=Party.objects.filter(pk=self.supplier_id).values("organization_id","kind","is_archived").first()
+            if not supplier or supplier["organization_id"]!=product_org or supplier["kind"]!=Party.Kind.SUPPLIER or supplier["is_archived"]:
+                raise ValidationError("Choose an active supplier in the product's organization.")
+
 class Quote(models.Model):
     class Status(models.TextChoices):
         DRAFT="draft","Draft"

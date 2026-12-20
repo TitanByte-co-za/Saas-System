@@ -221,6 +221,11 @@ def purchase_order_create(request):
             messages.warning(request,str(exc))
         else:
             initial.update({"product":snapshot["product"],"location":snapshot["location"],"quantity":snapshot["quantity"]})
+            from .models import ProductSupplierPreference
+            preferred=ProductSupplierPreference.objects.filter(product_id=snapshot["product"],product__organization=org,
+                supplier__kind=Party.Kind.SUPPLIER,supplier__is_archived=False).values_list("supplier_id",flat=True).first()
+            if preferred:
+                initial["supplier"]=preferred
     form=PurchaseOrderForm(request.POST or None,organization=org,initial=initial)
     if request.method=="POST" and form.is_valid():
         d=form.cleaned_data

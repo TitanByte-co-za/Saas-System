@@ -145,6 +145,15 @@ class PurchaseOrderForm(forms.Form):
         elif not self.errors: self.add_error(None,"Add at least one product line.")
         return cleaned
 
+class ProductSupplierPreferenceForm(forms.Form):
+    preferred_supplier=forms.ModelChoiceField(queryset=Party.objects.none(),required=False,
+        help_text="Used to preselect a supplier when creating a draft from a replenishment suggestion.")
+    def __init__(self,*args,organization,product=None,**kwargs):
+        super().__init__(*args,**kwargs)
+        self.fields["preferred_supplier"].queryset=Party.objects.filter(organization=organization,kind=Party.Kind.SUPPLIER,is_archived=False)
+        if not self.is_bound and product:
+            self.initial["preferred_supplier"]=getattr(getattr(product,"supplier_preference",None),"supplier_id",None)
+
 class ReceiveForm(forms.Form):
     quantity=forms.CharField(max_length=24)
     idempotency_key=forms.UUIDField(widget=forms.HiddenInput)

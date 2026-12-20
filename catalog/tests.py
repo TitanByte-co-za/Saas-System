@@ -100,6 +100,34 @@ class CatalogTests(TestCase):
         self.assertEqual(response.context["form"]["name"].value(), "Oil Filter")
         self.assertEqual(response.context["form"]["alternate_codes"].value(), "FIL-8921")
 
+    def test_product_edit_saves_tenant_scoped_preferred_supplier(self):
+        from commerce.models import Party, ProductSupplierPreference
+        product = create_product(organization=self.organization, actor=self.user, category=self.category, name="Oil Filter")
+        supplier = Party.objects.create(organization=self.organization, kind=Party.Kind.SUPPLIER, name="Parts Co")
+        self.client.force_login(self.user)
+        response = self.client.post(reverse("product_edit", args=(product.pk,)), {
+            "category": self.category.pk, "name": product.name, "alternate_codes": "",
+            "unit": "each", "description": "", "preferred_supplier": supplier.pk,
+        })
+        self.assertRedirects(response, reverse("product_detail", args=(product.pk,)))
+        self.assertEqual(ProductSupplierPreference.objects.get(product=product).supplier_id, supplier.pk)
+        second_supplier = Party.objects.create(organization=self.organization, kind=Party.Kind.SUPPLIER, name="Backup parts")
+        for selected_supplier in (supplier, second_supplier):
+            response = self.client.post(reverse("product_edit", args=(product.pk,)), {
+                "category": self.category.pk, "name": product.name, "alternate_codes": "",
+                "unit": "each", "description": "", "preferred_supplier": selected_supplier.pk,
+            })
+            self.assertRedirects(response, reverse("product_detail", args=(product.pk,)))
+            self.assertEqual(ProductSupplierPreference.objects.get(product=product).supplier_id, selected_supplier.pk)
+        foreign = Organization.objects.create(name="Elsewhere")
+        foreign_supplier = Party.objects.create(organization=foreign, kind=Party.Kind.SUPPLIER, name="Private vendor")
+        response = self.client.post(reverse("product_edit", args=(product.pk,)), {
+            "category": self.category.pk, "name": product.name, "alternate_codes": "",
+            "unit": "each", "description": "", "preferred_supplier": foreign_supplier.pk,
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(ProductSupplierPreference.objects.get(product=product).supplier_id, second_supplier.pk)
+
     def test_catalogue_results_are_paginated(self):
         for number in range(52):
             create_product(organization=self.organization, actor=self.user, category=self.category, name=f"Product {number:03d}", existing_code=f"PART{number:03d}")

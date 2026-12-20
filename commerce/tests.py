@@ -2,6 +2,7 @@ import uuid
 from decimal import Decimal
 from django.contrib.auth.models import User
 from django.core import signing
+from django.core.exceptions import ValidationError
 from django.test import Client, TestCase, TransactionTestCase, skipUnlessDBFeature
 from django.urls import reverse
 from django.db import connections, IntegrityError, transaction
@@ -12,7 +13,7 @@ from catalog.models import Category, Product, StockLocation
 from catalog.services import create_product
 from inventory.models import StockBalance, StockMovement, StockReservation
 from inventory.services import InsufficientStock, apply_stock_transaction
-from .models import Party, PurchaseOrder, PurchaseOrderLine, Quote, SalesOrder, SalesReturn
+from .models import Party, ProductSupplierPreference, PurchaseOrder, PurchaseOrderLine, Quote, SalesOrder, SalesReturn
 from .services import (CommerceError, approve_purchase_order, cancel_order, create_order,
                        dispatch_order, receive_purchase_order, create_quote, accept_quote, convert_quote_to_order,
                        create_sales_return, approve_sales_return, reject_sales_return, create_purchase_order)
@@ -282,6 +283,7 @@ class CommerceWorkflowTests(TestCase):
     def test_reorder_suggestion_prefills_a_reviewable_draft_purchase_order(self):
         from inventory.models import ReorderRule
         self.client.force_login(self.user)
+        ProductSupplierPreference.objects.create(product=self.product,supplier=self.supplier)
         ReorderRule.objects.create(organization=self.org,product=self.product,location=self.location,reorder_point=11,target_level=15)
         page=self.client.get(reverse("reorder_list"))
         self.assertEqual(page.status_code,200)
@@ -291,6 +293,7 @@ class CommerceWorkflowTests(TestCase):
         self.assertEqual(response.context["form"]["product"].value(),self.product.pk)
         self.assertEqual(response.context["form"]["location"].value(),self.location.pk)
         self.assertEqual(response.context["form"]["quantity"].value(),suggestion["suggested_quantity"])
+        self.assertEqual(response.context["form"]["supplier"].value(),self.supplier.pk)
         response=self.client.post(reverse("purchase_order_create"),{
             "supplier":self.supplier.pk,"location":self.location.pk,"product":self.product.pk,
             "quantity":str(suggestion["suggested_quantity"]),"suggestion_token":suggestion["suggestion_token"],
@@ -301,6 +304,14 @@ class CommerceWorkflowTests(TestCase):
         self.assertEqual(line.suggested_quantity,suggestion["suggested_quantity"])
         self.assertEqual(line.suggested_position,suggestion["inventory_position"])
         self.assertEqual(line.order.status,PurchaseOrder.Status.DRAFT)
+
+    def test_preferred_supplier_rejects_cross_tenant_or_customer_party(self):
+        foreign=Organization.objects.create(name="Other supplier tenant")
+        foreign_supplier=Party.objects.create(organization=foreign,kind=Party.Kind.SUPPLIER,name="Private vendor")
+        customer=Party.objects.create(organization=self.org,kind=Party.Kind.CUSTOMER,name="Not a vendor")
+        for party in (foreign_supplier,customer):
+            with self.assertRaises(ValidationError):
+                ProductSupplierPreference(product=self.product,supplier=party).full_clean()
 
     def test_assisted_purchase_creation_rejects_stale_signed_suggestion(self):
         from inventory.models import ReorderRule
