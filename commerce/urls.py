@@ -27,6 +27,7 @@ urlpatterns = [
  path("suppliers/<int:party_id>/archive/",views.party_archive,{"kind":Party.Kind.SUPPLIER},name="supplier_archive"),
  path("suppliers/<int:party_id>/restore/",views.party_restore,{"kind":Party.Kind.SUPPLIER},name="supplier_restore"),
  path("orders/",views.order_list,name="order_list"),path("orders/export.csv",views.commercial_records_export,{"kind":"orders"},name="order_export"),path("orders/new/",views.order_create,name="order_create"),
+ path("orders/deliveries/export.csv",views.commercial_records_export,{"kind":"deliveries"},name="delivery_note_export"),
  path("orders/<int:order_id>/",views.order_detail,name="order_detail"),path("orders/<int:order_id>/picking-list/",views.order_picking_list,name="order_picking_list"),path("orders/<int:order_id>/deliveries/<int:dispatch_id>/",views.order_delivery_note,name="order_delivery_note"),path("orders/<int:order_id>/lines/<int:line_id>/dispatch/",views.order_dispatch,name="order_dispatch"),
  path("orders/<int:order_id>/dispatch/",views.order_dispatch_bulk,name="order_dispatch_bulk"),
  path("orders/<int:order_id>/cancel/",views.order_cancel,name="order_cancel"),

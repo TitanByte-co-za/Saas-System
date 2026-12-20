@@ -9,7 +9,7 @@ from django.db.models import Prefetch
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 
-from .models import GoodsReceipt, Party, PurchaseOrder, PurchaseOrderLine, Quote, QuoteLine, SalesOrder, SalesOrderLine, SalesReturn, SalesReturnLine
+from .models import DispatchLine, DispatchRequest, GoodsReceipt, Party, PurchaseOrder, PurchaseOrderLine, Quote, QuoteLine, SalesOrder, SalesOrderLine, SalesReturn, SalesReturnLine
 from inventory.models import StockMovement
 from inventory.services import reorder_recommendations, stock_availability_queryset
 from catalog.models import StockLocation
@@ -146,6 +146,11 @@ def commercial_export_queryset(organization,kind):
     if kind=="returns":
         lines=SalesReturnLine.objects.filter(order_line__product__organization=organization).select_related("order_line__product").prefetch_related("order_line__product__codes").order_by("pk")
         return SalesReturn.objects.filter(organization=organization,order__organization=organization,order__customer__organization=organization,order__location__organization=organization).select_related("order__customer","order__location").prefetch_related(Prefetch("lines",queryset=lines)).order_by("pk")
+    if kind=="deliveries":
+        lines=DispatchLine.objects.filter(sales_order_line__order__organization=organization).order_by("pk")
+        return DispatchRequest.objects.filter(organization=organization,sales_order__organization=organization,
+            sales_order__customer__organization=organization,sales_order__location__organization=organization).select_related(
+                "sales_order").prefetch_related(Prefetch("lines",queryset=lines)).order_by("pk")
     raise ValueError("Unsupported commercial export.")
 
 
@@ -164,12 +169,17 @@ def commercial_export_rows(organization,kind):
             party=record.supplier.name; location=record.location.name; reason=""; reviewed=""; related=""
             price_note="No purchase order unit price is stored."
             line_rows=((line.pk,line.product.primary_code,line.description or line.product.name,line.quantity,line.quantity_received,"","") for line in record.lines.all())
-        else:
+        elif kind=="returns":
             party=record.order.customer.name; location=record.order.location.name; reason=record.reason
             reviewed=record.reviewed_at.isoformat() if record.reviewed_at else ""; related=str(record.order_id)
             price_note="No return price, refund, currency, or tax amount is stored."
             line_rows=((line.pk,line.order_line.product.primary_code,line.order_line.description or line.order_line.product.name,
                 line.quantity,"",line.restock_quantity,"") for line in record.lines.all())
+        else:
+            party=record.customer_name_snapshot; location=record.location_name_snapshot; reason=""; reviewed=""; related=str(record.sales_order_id)
+            price_note="No price, currency, tax, or payment amount is stored."
+            line_rows=((line.pk,line.product_code_snapshot,line.description_snapshot,line.quantity,"","","") for line in record.lines.all())
+        status="dispatched" if kind=="deliveries" else record.status
         line_rows=iter(line_rows)
         first_line=next(line_rows,None)
         if first_line is None:
@@ -178,5 +188,5 @@ def commercial_export_rows(organization,kind):
         else:
             line_rows=chain((first_line,),line_rows)
         for line_id,code,description,quantity,received,restock,unit_price in line_rows:
-            yield (kind,str(record.pk),line_id,record.status,record.created_at.isoformat(),reviewed,related,
+            yield (kind,str(record.pk),line_id,status,record.created_at.isoformat(),reviewed,related,
                 party,location,reason,code,description,quantity,received,restock,unit_price,price_note)

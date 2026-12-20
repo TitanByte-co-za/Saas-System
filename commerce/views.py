@@ -26,7 +26,7 @@ def commercial_records_export(request,kind):
     """Stream one type of this tenant's saved commercial documents and lines."""
     from django.utils.text import slugify
     from .reporting import COMMERCIAL_EXPORT_COLUMNS, commercial_export_rows
-    if kind not in {"quotes","orders","purchase-orders","returns"}:
+    if kind not in {"quotes","orders","purchase-orders","returns","deliveries"}:
         raise Http404
     organization=request.membership.organization
     writer=csv.writer(_CsvEcho())

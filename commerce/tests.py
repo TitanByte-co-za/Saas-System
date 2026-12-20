@@ -357,6 +357,52 @@ class CommerceWorkflowTests(TestCase):
         self.client.force_login(foreign_user)
         self.assertEqual(self.client.get(url).status_code,404)
 
+    def test_delivery_note_csv_is_streamed_formula_safe_and_tenant_scoped(self):
+        from .models import DispatchLine, DispatchRequest
+        self.customer.name="@Customer"
+        self.customer.save(update_fields=("name",))
+        order=self.order(2)
+        line=order.lines.get()
+        line.description="=Packed description"
+        line.save(update_fields=("description",))
+        dispatch_order(organization=self.org,actor=self.user,order=order,idempotency_key=uuid.uuid4(),quantities={line.pk:"1.250"})
+        dispatch=DispatchRequest.objects.get(organization=self.org,sales_order=order)
+        dispatch_line=DispatchLine.objects.get(dispatch_request=dispatch)
+
+        foreign=Organization.objects.create(name="Delivery CSV foreign org")
+        foreign_user=User.objects.create_user(username="delivery-csv-foreign",password="test-pass-12345")
+        Membership.objects.create(user=foreign_user,organization=foreign,role=Membership.Role.OWNER)
+        category=Category.objects.create(organization=foreign,name="Parts",code_prefix="FPA")
+        location=StockLocation.objects.create(organization=foreign,name="Private location",code="PRIVATE")
+        customer=Party.objects.create(organization=foreign,kind=Party.Kind.CUSTOMER,name="Private delivery customer")
+        product=create_product(organization=foreign,actor=foreign_user,category=category,name="Private delivery product",existing_code="PRIVATE-DEL")
+        apply_stock_transaction(organization=foreign,actor=foreign_user,product_id=product.pk,kind="receive",
+            changes=[(location,Decimal("2"))],reason="Opening",idempotency_key=uuid.uuid4())
+        foreign_order=create_order(organization=foreign,actor=foreign_user,customer=customer,location=location,
+            lines=[(product.pk,"2","1.00")])
+        dispatch_order(organization=foreign,actor=foreign_user,order=foreign_order,idempotency_key=uuid.uuid4(),
+            quantities={foreign_order.lines.get().pk:"1"})
+        self.client.force_login(self.user)
+        response=self.client.get(reverse("delivery_note_export"))
+        self.assertTrue(response.streaming)
+        self.assertEqual(response["Cache-Control"],"private, no-store")
+        raw=b"".join(response.streaming_content).decode("utf-8")
+        rows=list(csv.DictReader(io.StringIO(raw)))
+        self.assertEqual(len(rows),1)
+        row=rows[0]
+        self.assertEqual(row["record_type"],"deliveries")
+        self.assertEqual(row["record_id"],str(dispatch.pk))
+        self.assertEqual(row["line_id"],str(dispatch_line.pk))
+        self.assertEqual(row["status"],"dispatched")
+        self.assertEqual(row["related_record_id"],str(order.pk))
+        self.assertEqual(row["party_name"],"'@Customer")
+        self.assertEqual(row["product_code"],self.product.primary_code)
+        self.assertEqual(row["product_description"],"'=Packed description")
+        self.assertEqual(row["quantity"],"1.250")
+        self.assertIn("No price, currency, tax, or payment amount is stored.",row["price_note"])
+        self.assertNotIn("Private delivery",raw)
+        self.assertContains(self.client.get(reverse("order_list")),reverse("delivery_note_export"))
+
     def test_final_dispatch_replay_and_adjustment_reservation_guard(self):
         order=self.order(); line=order.lines.get(); key=uuid.uuid4()
         dispatch_order(organization=self.org,actor=self.user,order=order,idempotency_key=key,quantities={line.pk:"5"})
