@@ -2,6 +2,7 @@ import uuid
 from decimal import Decimal
 
 from django.db import transaction
+from django.db.models import Max
 from django.utils import timezone
 
 from accounts.models import Membership
@@ -12,6 +13,26 @@ from .services import StockError, apply_stock_transaction
 _STOCKTAKE_NAMESPACE = uuid.UUID("dd8f1e20-c492-4cad-a186-2ddc3f448f93")
 
 
+def _snapshot_lines(*, stocktake, organization, location):
+    products = list(Product.objects.filter(organization=organization, is_archived=False).order_by("pk"))
+    # Lock a row for every active product, including zero-stock products, so the
+    # balance snapshot and movement watermark cannot straddle an in-flight write.
+    for product in products:
+        StockBalance.objects.get_or_create(organization=organization, product=product, location=location)
+    balances = {
+        balance.product_id: balance.on_hand
+        for balance in StockBalance.objects.select_for_update().filter(
+            organization=organization, location=location, product__in=products,
+        ).order_by("product_id")
+    }
+    watermarks = dict(StockMovement.objects.filter(organization=organization, location=location)
+        .values("product_id").annotate(watermark=Max("pk")).values_list("product_id", "watermark"))
+    StocktakeLine.objects.bulk_create([
+        StocktakeLine(stocktake=stocktake, product=product, expected_quantity=balances[product.pk], movement_watermark=watermarks.get(product.pk) or 0)
+        for product in products
+    ])
+
+
 def create_stocktake(*, organization, actor, location_id):
     if not Membership.objects.filter(organization=organization, user=actor, is_active=True, role__in=(Membership.Role.OWNER, Membership.Role.ADMIN, Membership.Role.MANAGER, Membership.Role.STAFF)).exists():
         raise StockError("An active stock operator membership is required.")
@@ -20,13 +41,26 @@ def create_stocktake(*, organization, actor, location_id):
         raise StockError("Location is unavailable in this organization.")
     with transaction.atomic():
         stocktake = Stocktake.objects.create(organization=organization, location=location, created_by=actor)
-        balances = dict(StockBalance.objects.filter(organization=organization, location=location).values_list("product_id", "on_hand"))
-        products = Product.objects.filter(organization=organization, is_archived=False).order_by("pk")
-        StocktakeLine.objects.bulk_create([
-            StocktakeLine(stocktake=stocktake, product=product, expected_quantity=balances.get(product.pk, Decimal("0.000")))
-            for product in products
-        ])
+        _snapshot_lines(stocktake=stocktake, organization=organization, location=location)
     return stocktake
+
+
+@transaction.atomic
+def restart_stocktake(*, organization, actor, stocktake_id):
+    """Close a stale attempt and start a fresh snapshot at the same location."""
+    if not Membership.objects.filter(organization=organization, user=actor, is_active=True, role__in=(Membership.Role.OWNER, Membership.Role.ADMIN, Membership.Role.MANAGER, Membership.Role.STAFF)).exists():
+        raise StockError("An active stock operator membership is required.")
+    previous = Stocktake.objects.select_for_update().filter(organization=organization, pk=stocktake_id).first()
+    if previous is None or previous.status != Stocktake.Status.OPEN:
+        raise StockError("Only an open stocktake can be restarted.")
+    location = StockLocation.objects.filter(organization=organization, pk=previous.location_id, is_active=True).first()
+    if location is None:
+        raise StockError("The stocktake location is no longer active.")
+    previous.status = Stocktake.Status.CANCELLED
+    previous.save(update_fields=("status",))
+    current = Stocktake.objects.create(organization=organization, location=location, created_by=actor)
+    _snapshot_lines(stocktake=current, organization=organization, location=location)
+    return current
 
 
 def record_stocktake_count(*, organization, actor, line_id, raw_quantity):
@@ -106,7 +140,7 @@ def post_stocktake(*, organization, actor, stocktake_id):
         for line in lines:
             if StockMovement.objects.filter(
                 organization=organization, product=line.product, location=stocktake.location,
-                created_at__gt=stocktake.created_at,
+                pk__gt=line.movement_watermark,
             ).exists():
                 raise StockError("Stock moved after the count began. Restart this stocktake before posting.")
             if balances[line.product_id].on_hand != line.expected_quantity:

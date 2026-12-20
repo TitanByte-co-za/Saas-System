@@ -1,11 +1,12 @@
 from django.contrib import messages
 from django.core.paginator import Paginator
 from django.db import IntegrityError
+from django.db.models import Max
 from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.http import require_http_methods
 from accounts.services import STOCK_ROLES, membership_required
 from .forms import StockTransactionForm
-from .models import StockBalance, StockTransaction
+from .models import StockBalance, StockMovement, StockTransaction
 from .services import StockError, apply_stock_transaction, stock_availability_queryset
 
 @membership_required()
@@ -141,7 +142,7 @@ def stocktake_create(request):
 @require_http_methods(["GET", "POST"])
 def stocktake_detail(request, stocktake_id):
     from .models import Stocktake, StocktakeLine
-    from .stocktakes import StockError, record_stocktake_count, record_stocktake_counts, post_stocktake, cancel_stocktake
+    from .stocktakes import StockError, record_stocktake_count, record_stocktake_counts, post_stocktake, cancel_stocktake, restart_stocktake
     organization = request.membership.organization
     stocktake = get_object_or_404(Stocktake.objects.select_related("location"), organization=organization, pk=stocktake_id)
     if request.method == "POST":
@@ -193,8 +194,27 @@ def stocktake_detail(request, stocktake_id):
             else:
                 messages.success(request, "Stocktake cancelled. No stock was changed.")
                 return redirect("stocktake_detail", stocktake_id=stocktake.pk)
+        elif action == "restart":
+            try:
+                restarted = restart_stocktake(organization=organization, actor=request.user, stocktake_id=stocktake.pk)
+            except StockError as error:
+                messages.error(request, str(error))
+            else:
+                messages.success(request, "The old count was saved as cancelled and a fresh stocktake snapshot is ready.")
+                return redirect("stocktake_detail", stocktake_id=restarted.pk)
     lines = list(StocktakeLine.objects.filter(stocktake=stocktake).select_related("product").order_by("product__name"))
     counted = sum(line.counted_quantity is not None for line in lines)
+    current_balances = dict(StockBalance.objects.filter(organization=organization, location=stocktake.location).values_list("product_id", "on_hand"))
+    latest_movement_ids = dict(StockMovement.objects.filter(
+        organization=organization, location=stocktake.location,
+        product_id__in=[line.product_id for line in lines],
+    ).values("product_id").annotate(latest_id=Max("pk")).values_list("product_id", "latest_id"))
+    stale = any(
+        latest_movement_ids.get(line.product_id, 0) > line.movement_watermark
+        or current_balances.get(line.product_id, 0) != line.expected_quantity
+        or line.product.is_archived
+        for line in lines
+    )
     for line in lines:
         line.variance = line.counted_quantity - line.expected_quantity if line.counted_quantity is not None else None
     return render(request, "inventory/stocktake_detail.html", {
@@ -203,4 +223,5 @@ def stocktake_detail(request, stocktake_id):
         "counted": counted,
         "can_count": request.membership.role in ("owner", "admin", "manager", "staff"),
         "can_post": request.membership.role in ("owner", "admin", "manager"),
+        "stale": stale,
     })

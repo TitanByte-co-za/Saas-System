@@ -108,6 +108,7 @@ class StocktakeLine(models.Model):
     stocktake = models.ForeignKey(Stocktake, on_delete=models.CASCADE, related_name="lines")
     product = models.ForeignKey(Product, on_delete=models.PROTECT, related_name="stocktake_lines")
     expected_quantity = models.DecimalField(max_digits=18, decimal_places=3)
+    movement_watermark = models.PositiveBigIntegerField(default=0)
     counted_quantity = models.DecimalField(max_digits=18, decimal_places=3, null=True, blank=True)
     class Meta:
         constraints = [

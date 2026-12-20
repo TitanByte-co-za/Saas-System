@@ -11,7 +11,7 @@ from catalog.models import Category, Product, StockLocation
 from catalog.services import create_product
 from .models import StockBalance, StockMovement, StockTransaction, StockReservation, ReorderRule, Stocktake, StocktakeLine
 from .services import IdempotencyConflict, InsufficientStock, StockError, apply_stock_transaction, reorder_recommendations
-from .stocktakes import create_stocktake, record_stocktake_count, record_stocktake_counts, post_stocktake
+from .stocktakes import create_stocktake, record_stocktake_count, record_stocktake_counts, post_stocktake, restart_stocktake
 
 class InventoryTests(TestCase):
     def setUp(self):
@@ -254,6 +254,46 @@ class StocktakeTests(TestCase):
             post_stocktake(organization=self.org,actor=self.user,stocktake_id=stocktake.pk)
         self.assertEqual(stocktake.status,"open")
         self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,Decimal("11.000"))
+
+    def test_restart_cancels_stale_attempt_and_snapshots_current_stock(self):
+        old=create_stocktake(organization=self.org,actor=self.user,location_id=self.location.pk)
+        old_line=old.lines.get()
+        record_stocktake_count(organization=self.org,actor=self.user,line_id=old_line.pk,raw_quantity="10")
+        apply_stock_transaction(organization=self.org,actor=self.user,product_id=self.product.pk,kind="receive",changes=[(self.location,Decimal("2"))],reason="Receipt during count",idempotency_key=uuid.uuid4())
+        current=restart_stocktake(organization=self.org,actor=self.user,stocktake_id=old.pk)
+        old.refresh_from_db()
+        self.assertEqual(old.status,Stocktake.Status.CANCELLED)
+        self.assertNotEqual(current.pk,old.pk)
+        self.assertEqual(current.location_id,self.location.pk)
+        self.assertEqual(current.lines.get(product=self.product).expected_quantity,Decimal("12.000"))
+        self.assertGreater(current.lines.get(product=self.product).movement_watermark,old_line.movement_watermark)
+        self.assertIsNone(current.lines.get(product=self.product).counted_quantity)
+        with self.assertRaisesMessage(StockError,"Only open stocktakes"):
+            post_stocktake(organization=self.org,actor=self.user,stocktake_id=old.pk)
+
+    def test_stale_stocktake_ui_offers_guided_restart(self):
+        self.client.force_login(self.user)
+        old=create_stocktake(organization=self.org,actor=self.user,location_id=self.location.pk)
+        apply_stock_transaction(organization=self.org,actor=self.user,product_id=self.product.pk,kind="receive",changes=[(self.location,Decimal("1"))],reason="Receipt during count",idempotency_key=uuid.uuid4())
+        url=reverse("stocktake_detail",args=[old.pk])
+        response=self.client.get(url)
+        self.assertTrue(response.context["stale"])
+        self.assertContains(response,"Restart with current stock")
+        response=self.client.post(url,{"action":"restart"})
+        self.assertEqual(response.status_code,302)
+        old.refresh_from_db()
+        self.assertEqual(old.status,Stocktake.Status.CANCELLED)
+        new=Stocktake.objects.exclude(pk=old.pk).get()
+        self.assertEqual(new.lines.get(product=self.product).expected_quantity,Decimal("11.000"))
+
+    def test_staff_sees_stale_warning_and_can_restart_count(self):
+        self.client.force_login(self.user)
+        old=create_stocktake(organization=self.org,actor=self.user,location_id=self.location.pk)
+        Membership.objects.filter(user=self.user,organization=self.org).update(role=Membership.Role.STAFF)
+        apply_stock_transaction(organization=self.org,actor=self.user,product_id=self.product.pk,kind="receive",changes=[(self.location,Decimal("1"))],reason="Receipt during count",idempotency_key=uuid.uuid4())
+        response=self.client.get(reverse("stocktake_detail",args=[old.pk]))
+        self.assertTrue(response.context["stale"])
+        self.assertContains(response,"Restart with current stock")
 
     def test_stocktake_is_tenant_scoped_and_staff_cannot_post(self):
         stocktake=create_stocktake(organization=self.org,actor=self.user,location_id=self.location.pk)
