@@ -68,6 +68,29 @@ class InventoryTests(TestCase):
         self.assertEqual(transfers.count(), 2)
         self.assertEqual(sum(transfers.values_list("quantity_delta", flat=True)), 0)
 
+    def test_movement_ledger_export_is_tenant_scoped_and_formula_safe(self):
+        self.apply(StockTransaction.Kind.RECEIVE,changes=[(self.location,Decimal("3"))],reason="=untrusted()")
+        other=Organization.objects.create(name="Other tenant")
+        other_user=User.objects.create_user(username="ledger-other",password="test-pass-12345")
+        Membership.objects.create(user=other_user,organization=other,role=Membership.Role.OWNER)
+        category=Category.objects.create(organization=other,name="Parts",code_prefix="OTH")
+        product=create_product(organization=other,actor=other_user,category=category,name="Private stock",existing_code="OTHER1")
+        location=StockLocation.objects.create(organization=other,name="Other",code="OTHER")
+        apply_stock_transaction(organization=other,actor=other_user,product_id=product.pk,kind="receive",
+            changes=[(location,Decimal("8"))],reason="Other tenant movement",idempotency_key=uuid.uuid4())
+        self.client.force_login(self.user)
+        response=self.client.get(reverse("movement_export"))
+        self.assertEqual(response.status_code,200)
+        self.assertEqual(response["Cache-Control"],"private, no-store")
+        self.assertIn("attachment",response["Content-Disposition"])
+        content=b"".join(response.streaming_content).decode()
+        rows=list(csv.reader(io.StringIO(content)))
+        self.assertEqual(rows[0][0:5],["movement_id","transaction_id","created_at","transaction_kind","movement_kind"])
+        self.assertEqual(len(rows),2)
+        self.assertEqual(rows[1][7:13],[self.product.primary_code,self.product.name,self.product.unit,self.location.code,self.location.name,"3.000"])
+        self.assertEqual(rows[1][5],"'=untrusted()")
+        self.assertNotIn("Private stock",content)
+
     def test_cross_tenant_location_and_actor_are_denied(self):
         other = Organization.objects.create(name="Other")
         other_location = StockLocation.objects.create(organization=other, name="Other", code="OTHER")

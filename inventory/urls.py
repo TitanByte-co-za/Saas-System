@@ -3,6 +3,7 @@ from . import views
 
 urlpatterns = [
     path("", views.movement_list, name="movement_list"),
+    path("export.csv", views.movement_export, name="movement_export"),
     path("new/", views.transaction_create, name="transaction_create"),
     path("availability/", views.transaction_availability, name="transaction_availability"),
     path("reorder/", views.reorder_list, name="reorder_list"),

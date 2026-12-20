@@ -1,11 +1,13 @@
 from decimal import Decimal
+import csv
 from django.contrib import messages
 from django.core.paginator import Paginator
 from django.db import IntegrityError
 from django.db.models import Max
-from django.http import HttpResponse, JsonResponse
+from django.http import HttpResponse, JsonResponse, StreamingHttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
-from django.views.decorators.http import require_http_methods, require_POST
+from django.utils.text import get_valid_filename
+from django.views.decorators.http import require_GET, require_http_methods, require_POST
 from accounts.services import STOCK_ROLES, membership_required
 from catalog.models import Product, ProductCode, StockLocation
 from .forms import StockTransactionForm
@@ -24,6 +26,43 @@ def movement_list(request):
         "balances_previous_url": _page_url(request, balances, "balances_page", "previous"),
         "balances_next_url": _page_url(request, balances, "balances_page", "next"),
     })
+
+class _CsvEcho:
+    def write(self,value):
+        return value
+
+def _movement_csv_value(value):
+    if isinstance(value,(int,Decimal)):
+        return value
+    text=str(value if value is not None else "")
+    return "'"+text if text.lstrip().startswith(("=","+","-","@","\t","\r")) else text
+
+@membership_required()
+@require_GET
+def movement_export(request):
+    """Download the current tenant's complete signed stock movement ledger."""
+    organization=request.membership.organization
+    movements=StockMovement.objects.filter(
+        organization=organization,transaction__organization=organization,
+        product__organization=organization,location__organization=organization,
+    ).select_related("transaction","transaction__created_by","product","location").prefetch_related(
+        "product__codes",
+    ).order_by("created_at","pk").iterator(chunk_size=500)
+    writer=csv.writer(_CsvEcho())
+    def rows():
+        yield writer.writerow(("movement_id","transaction_id","created_at","transaction_kind","movement_kind",
+            "reason","recorded_by","product_code","product_name","unit","location_code","location_name","quantity_delta"))
+        for movement in movements:
+            values=(movement.pk,movement.transaction_id,movement.created_at.isoformat(),movement.transaction.kind,
+                movement.kind,movement.transaction.reason,movement.transaction.created_by.get_full_name() or movement.transaction.created_by.username,
+                movement.product.primary_code,movement.product.name,movement.product.unit,movement.location.code,
+                movement.location.name,movement.quantity_delta)
+            yield writer.writerow([_movement_csv_value(value) for value in values])
+    response=StreamingHttpResponse(rows(),content_type="text/csv; charset=utf-8")
+    response["Content-Disposition"]=f'attachment; filename="{get_valid_filename(organization.slug)}-stock-movements.csv"'
+    response["X-Content-Type-Options"]="nosniff"
+    response["Cache-Control"]="private, no-store"
+    return response
 
 def _page_url(request, page, parameter, direction):
     if direction == "previous" and not page.has_previous():
