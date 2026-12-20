@@ -41,7 +41,7 @@ def transaction_create(request):
     initial={}
     if request.method=="GET":
         requested_product=request.GET.get("product")
-        if requested_product:
+        if requested_product and requested_product.isdecimal():
             initial_product=Product.objects.filter(organization=organization,is_archived=False,pk=requested_product).values_list("pk",flat=True).first()
             if initial_product is not None:
                 initial["product"]=initial_product

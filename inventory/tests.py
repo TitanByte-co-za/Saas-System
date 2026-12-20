@@ -98,6 +98,9 @@ class InventoryTests(TestCase):
         foreign=create_product(organization=other,actor=other_user,category=category,name="Foreign")
         forged=self.client.get(reverse("transaction_create"),{"product":foreign.pk})
         self.assertIsNone(forged.context["form"]["product"].value())
+        malformed=self.client.get(reverse("transaction_create"),{"product":"not-a-number"})
+        self.assertEqual(malformed.status_code,200)
+        self.assertIsNone(malformed.context["form"]["product"].value())
 
     def test_transaction_availability_preview_counts_reservations_and_scanned_aliases(self):
         from commerce.models import Party
