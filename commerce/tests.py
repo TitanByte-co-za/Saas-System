@@ -250,6 +250,25 @@ class CommerceWorkflowTests(TestCase):
         self.client.force_login(other_user)
         self.assertEqual(self.client.get(reverse("purchase_order_document",args=(po.pk,))).status_code,404)
 
+    def test_quote_print_document_calculates_entered_amounts_without_currency_or_tax(self):
+        quote=create_quote(organization=self.org,actor=self.user,customer=self.customer,
+            lines=[(self.product.pk,"2","3.75")])
+        self.client.force_login(self.user)
+        response=self.client.get(reverse("quote_document",args=(quote.pk,)))
+        self.assertEqual(response.status_code,200)
+        self.assertEqual(response["Cache-Control"],"private, no-store")
+        self.assertContains(response,self.org.name)
+        self.assertContains(response,self.customer.name)
+        self.assertContains(response,self.product.primary_code)
+        self.assertContains(response,"7.50")
+        self.assertContains(response,"Currency and tax are not configured")
+        self.assertContains(response,"does not send or accept the quote")
+        other=Organization.objects.create(name="Other quote tenant")
+        other_user=User.objects.create_user(username="other-quote-document",password="test-pass-12345")
+        Membership.objects.create(user=other_user,organization=other,role=Membership.Role.OWNER)
+        self.client.force_login(other_user)
+        self.assertEqual(self.client.get(reverse("quote_document",args=(quote.pk,))).status_code,404)
+
     def test_sales_pages_are_tenant_scoped_and_create_workflow(self):
         self.client.force_login(self.user)
         response=self.client.get("/commerce/customers/")

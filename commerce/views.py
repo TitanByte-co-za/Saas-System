@@ -1,3 +1,4 @@
+from decimal import Decimal
 from django.contrib import messages
 from django.core.paginator import Paginator
 from django.db import IntegrityError
@@ -255,6 +256,23 @@ def quote_list(request):
     page=Paginator(quotes,50).get_page(request.GET.get("page"))
     previous_url,next_url=_page_links(request,page)
     return render(request,"commerce/quote_list.html",{"quotes":page,"page_obj":page,"previous_url":previous_url,"next_url":next_url})
+
+@membership_required()
+@require_GET
+def quote_document(request,quote_id):
+    organization=request.membership.organization
+    quote=get_object_or_404(Quote.objects.filter(organization=organization).select_related("organization","customer")
+        .prefetch_related("lines__product__codes"),pk=quote_id)
+    lines=[]
+    total=Decimal("0.00")
+    for line in quote.lines.all():
+        line_total=line.quantity*line.unit_price
+        total+=line_total
+        lines.append({"line":line,"total":line_total})
+    response=render(request,"commerce/quote_document.html",{"quote":quote,"lines":lines,"total":total})
+    response["Cache-Control"]="private, no-store"
+    response["X-Content-Type-Options"]="nosniff"
+    return response
 
 @membership_required(WRITE_ROLES)
 @require_http_methods(["GET","POST"])

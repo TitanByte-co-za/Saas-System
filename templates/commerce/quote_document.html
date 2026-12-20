@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% load static %}
+{% block title %}Quote #{{ quote.pk }} · TitanByte{% endblock %}
+{% block extra_head %}<link rel="stylesheet" href="{% static 'purchase_order_print.css' %}">{% endblock %}
+{% block content %}
+<article class="purchase-document">
+  <header class="document-header">
+    <div><p class="eyebrow">SALES QUOTE</p><h1>Quote #{{ quote.pk }}</h1><p>{{ quote.get_status_display }}</p></div>
+    <div class="document-actions"><button class="button" type="button" onclick="window.print()">Print / save as PDF</button><a class="button secondary" href="{% url 'quote_list' %}">Back to quotes</a></div>
+  </header>
+  <section class="document-meta" aria-label="Quote details">
+    <div><strong>Business</strong><br>{{ quote.organization.name }}</div>
+    <div><strong>Prepared for</strong><br>{{ quote.customer.name }}{% if quote.customer.email %}<br>{{ quote.customer.email }}{% endif %}{% if quote.customer.phone %}<br>{{ quote.customer.phone }}{% endif %}</div>
+    <div><strong>Created</strong><br>{{ quote.created_at|date:"j F Y, H:i" }}</div>
+    <div><strong>Reference</strong><br>TitanByte quote #{{ quote.pk }}</div>
+  </section>
+  <h2>Quoted items</h2>
+  <div class="table-wrap"><table><thead><tr><th>Stock code</th><th>Product</th><th>Quantity</th><th>Unit price</th><th>Line amount</th></tr></thead><tbody>
+    {% for item in lines %}<tr><td>{{ item.line.product.primary_code }}</td><td>{{ item.line.description|default:item.line.product.name }}<br><small>Unit: {{ item.line.product.unit }}</small></td><td>{{ item.line.quantity }}</td><td>{{ item.line.unit_price|floatformat:2 }}</td><td>{{ item.total|floatformat:2 }}</td></tr>{% empty %}<tr><td colspan="5">No items recorded.</td></tr>{% endfor %}
+  </tbody></table></div>
+  <p><strong>Subtotal (entered prices):</strong> {{ total|floatformat:2 }}</p>
+  <p class="document-note"><strong>Currency and tax are not configured.</strong> Amounts are shown exactly as entered, without a currency symbol or tax calculation. Confirm currency, tax and validity terms directly with the customer. This quote does not reserve stock; accepting it in StockSystem still requires conversion to an order.</p>
+  <p>Generated from TitanByte StockSystem. This document does not send or accept the quote.</p>
+</article>
+{% endblock %}
