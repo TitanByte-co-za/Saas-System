@@ -14,6 +14,25 @@ from .models import Category, Product, StockLocation
 from .services import CodeConflict, create_product, search_products, update_product
 
 @membership_required()
+@never_cache
+@require_GET
+def product_search(request):
+    """Quick tenant-scoped lookup by product name, primary code, or alias."""
+    organization=request.membership.organization
+    query=request.GET.get("q","")[:120]
+    products=list(search_products(organization=organization,query=query,include_archived=False).order_by("name","pk")[:20]) if query.strip() else []
+    balances_by_product={}
+    if products:
+        for balance in stock_availability_queryset(organization).filter(product_id__in=[item.pk for item in products]).select_related("product","location").order_by("product__name","location__name"):
+            balances_by_product.setdefault(balance.product_id,[]).append(balance)
+    results=[{"product":product,"balances":balances_by_product.get(product.pk,[])} for product in products]
+    response=render(request,"catalog/product_search.html",{
+        "query":query,"results":results,
+    })
+    response["Cache-Control"]="private, no-store"
+    return response
+
+@membership_required()
 def product_list(request):
     include_archived = request.GET.get("archived") == "1"
     query = request.GET.get("q", "")[:120]

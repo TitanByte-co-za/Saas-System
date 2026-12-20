@@ -62,6 +62,31 @@ class CatalogTests(TestCase):
         response = self.client.get(reverse("product_list"), {"q": "PRIVATE1"})
         self.assertNotContains(response, "Private Part")
 
+    def test_workspace_product_search_resolves_alias_and_shows_tenant_location_availability(self):
+        from inventory.models import StockBalance
+        from inventory.services import apply_stock_transaction
+        product=create_product(organization=self.organization,actor=self.user,category=self.category,name="Oil Filter",
+            existing_code="SEARCH01",alternate_codes=["SUP-SEARCH-1"])
+        location=StockLocation.objects.create(organization=self.organization,name="Main",code="MAIN")
+        apply_stock_transaction(organization=self.organization,actor=self.user,product_id=product.pk,kind="receive",
+            changes=[(location,Decimal("7"))],reason="Opening stock",idempotency_key=uuid.uuid4())
+        other=Organization.objects.create(name="Beta")
+        other_user=User.objects.create_user(username="search-beta",password="test-pass-12345")
+        Membership.objects.create(user=other_user,organization=other,role=Membership.Role.OWNER)
+        other_category=Category.objects.create(organization=other,name="Filters",code_prefix="BET")
+        create_product(organization=other,actor=other_user,category=other_category,name="Private Oil Filter",existing_code="SEARCH01")
+        self.client.force_login(self.user)
+        response=self.client.get(reverse("product_search"),{"q":"SUP-SEARCH-1"})
+        self.assertEqual(response.status_code,200)
+        self.assertIn("no-store",response["Cache-Control"])
+        self.assertContains(response,"Oil Filter")
+        self.assertContains(response,"SUP-SEARCH-1")
+        self.assertContains(response,"7.000 on hand, 0.000 reserved, 7.000 available")
+        self.assertNotContains(response,"Private Oil Filter")
+        self.assertContains(response,reverse("product_search"))
+        Membership.objects.filter(organization=self.organization,user=self.user).update(role=Membership.Role.READ_ONLY)
+        self.assertNotContains(self.client.get(reverse("product_search")),"Record stock")
+
     def test_product_label_selection_and_render_are_tenant_scoped_and_read_only(self):
         from inventory.models import StockBalance, StockTransaction
         import segno

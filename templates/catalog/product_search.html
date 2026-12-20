@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block title %}Find products · StockSystem{% endblock %}
+{% block content %}
+<div class="page-heading"><div><p class="eyebrow">QUICK FIND</p><h1>Find a product</h1><p class="muted">Search active products by name, exact primary code or alternate reference. Stock shown is current recorded stock.</p></div></div>
+<form method="get" role="search" class="search-form"><label class="visually-hidden" for="product-search-q">Product name or stock code</label><input id="product-search-q" name="q" value="{{ query }}" maxlength="120" autocomplete="off" autofocus placeholder="Product name, stock code, or scanned code"><button class="button">Find</button></form>
+{% if query %}
+  {% if results %}
+    <section class="panel"><h2>Matching products</h2><div class="table-scroll"><table><thead><tr><th>Product</th><th>References</th><th>Recorded stock</th><th></th></tr></thead><tbody>
+    {% for result in results %}<tr><td><a href="{% url 'product_detail' result.product.pk %}">{{ result.product.name }}</a><br><span class="muted">{{ result.product.category.name }} · {{ result.product.unit }}</span></td><td><code>{{ result.product.primary_code }}</code>{% for code in result.product.codes.all %}{% if not code.is_primary %}<br><code>{{ code.code }}</code>{% endif %}{% endfor %}</td><td>{% if result.balances %}{% for balance in result.balances %}{{ balance.location.name }}: {{ balance.on_hand|floatformat:3 }} on hand, {{ balance.reserved|floatformat:3 }} reserved, {{ balance.available|floatformat:3 }} available{% if not forloop.last %}<br>{% endif %}{% endfor %}{% else %}<span class="muted">No stock recorded</span>{% endif %}</td><td>{% if active_membership.role == 'owner' or active_membership.role == 'admin' or active_membership.role == 'manager' or active_membership.role == 'staff' %}<a class="button secondary" href="{% url 'transaction_create' %}?product={{ result.product.pk }}">Record stock</a>{% endif %}</td></tr>{% endfor %}
+    </tbody></table></div><p class="muted">Showing up to 20 active matches. Use the full catalogue search for archived items.</p></section>
+  {% else %}<section class="panel empty-state"><h2>No active product matched</h2><p>Check the name or scan a primary/alternate stock code.</p><a class="button secondary" href="{% url 'product_list' %}?q={{ query|urlencode }}">Search full catalogue</a></section>{% endif %}
+{% else %}<section class="panel"><p>Enter a product name or exact stock code. Search works with the product's primary and alternate references.</p></section>{% endif %}
+{% endblock %}
