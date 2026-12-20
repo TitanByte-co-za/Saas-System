@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% load static %}
+{% block title %}Purchase order #{{ order.pk }} · TitanByte{% endblock %}
+{% block extra_head %}<link rel="stylesheet" href="{% static 'purchase_order_print.css' %}">{% endblock %}
+{% block content %}
+<article class="purchase-document">
+  <header class="document-header">
+    <div><p class="eyebrow">PURCHASE ORDER</p><h1>Order #{{ order.pk }}</h1><p>{{ order.get_status_display }}</p></div>
+    <div class="document-actions"><button class="button" type="button" onclick="window.print()">Print / save as PDF</button><a class="button secondary" href="{% url 'purchase_order_list' %}">Back to purchasing</a></div>
+  </header>
+  <section class="document-meta" aria-label="Order details">
+    <div><strong>Buyer</strong><br>{{ order.organization.name }}</div>
+    <div><strong>Supplier</strong><br>{{ order.supplier.name }}{% if order.supplier.email %}<br>{{ order.supplier.email }}{% endif %}{% if order.supplier.phone %}<br>{{ order.supplier.phone }}{% endif %}</div>
+    <div><strong>Deliver to</strong><br>{{ order.location.name }} ({{ order.location.code }})</div>
+    <div><strong>Created</strong><br>{{ order.created_at|date:"j F Y, H:i" }}</div>
+    <div><strong>Reference</strong><br>TitanByte purchase order #{{ order.pk }}</div>
+  </section>
+  <h2>Requested items</h2>
+  <div class="table-wrap"><table><thead><tr><th>Stock code</th><th>Product</th><th>Quantity</th><th>Received</th></tr></thead><tbody>
+    {% for line in lines %}<tr><td>{{ line.product.primary_code }}</td><td>{{ line.description|default:line.product.name }}<br><small>Unit: {{ line.product.unit }}</small></td><td>{{ line.quantity }}</td><td>{{ line.quantity_received }}</td></tr>{% empty %}<tr><td colspan="4">No items recorded.</td></tr>{% endfor %}
+  </tbody></table></div>
+  <p class="document-note"><strong>Pricing is not included.</strong> TitanByte StockSystem has no configured purchase pricing, currency or tax information. Confirm commercial terms directly with the supplier before ordering.</p>
+  <p>Generated from TitanByte StockSystem. This document does not send an order or change its status.</p>
+</article>
+{% endblock %}

@@ -226,6 +226,30 @@ class CommerceWorkflowTests(TestCase):
         self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,Decimal("12.000"))
         self.assertEqual(line.__class__.objects.get(pk=line.pk).quantity_received,Decimal("2"))
 
+    def test_purchase_order_print_document_is_tenant_scoped_and_states_missing_pricing(self):
+        po=create_purchase_order(organization=self.org,actor=self.user,supplier=self.supplier,location=self.location,
+            lines=[(self.product.pk,"4")])
+        line=po.lines.get()
+        line.description="Supplier filter reference"
+        line.save(update_fields=("description",))
+        self.client.force_login(self.user)
+        response=self.client.get(reverse("purchase_order_document",args=(po.pk,)))
+        self.assertEqual(response.status_code,200)
+        self.assertEqual(response["Cache-Control"],"private, no-store")
+        self.assertEqual(response["X-Content-Type-Options"],"nosniff")
+        self.assertContains(response,"Purchase order")
+        self.assertContains(response,self.org.name)
+        self.assertContains(response,"Supplier filter reference")
+        self.assertContains(response,self.product.primary_code)
+        self.assertContains(response,"each")
+        self.assertContains(response,"Pricing is not included")
+        self.assertContains(response,"Print / save as PDF")
+        other=Organization.objects.create(name="Different tenant")
+        other_user=User.objects.create_user(username="other-po-document",password="test-pass-12345")
+        Membership.objects.create(user=other_user,organization=other,role=Membership.Role.OWNER)
+        self.client.force_login(other_user)
+        self.assertEqual(self.client.get(reverse("purchase_order_document",args=(po.pk,))).status_code,404)
+
     def test_sales_pages_are_tenant_scoped_and_create_workflow(self):
         self.client.force_login(self.user)
         response=self.client.get("/commerce/customers/")

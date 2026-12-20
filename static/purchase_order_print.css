@@ -1,0 +1,16 @@
+.purchase-document { max-width: 900px; margin: 1.5rem auto; background: #fff; color: #171717; padding: 2rem; }
+.purchase-document .document-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 1rem; }
+.purchase-document .document-meta { display: grid; grid-template-columns: repeat(2, minmax(10rem, 1fr)); gap: .75rem 2rem; margin: 1.5rem 0; }
+.purchase-document table { width: 100%; border-collapse: collapse; }
+.purchase-document th, .purchase-document td { padding: .65rem; border-bottom: 1px solid #c8c8c8; text-align: left; vertical-align: top; }
+.purchase-document th:nth-child(3), .purchase-document td:nth-child(3), .purchase-document th:nth-child(4), .purchase-document td:nth-child(4) { text-align: right; }
+.purchase-document .document-note { margin-top: 1.5rem; padding: 1rem; border: 1px solid #c8c8c8; }
+@media print {
+  @page { margin: 16mm; }
+  body { background: #fff !important; }
+  .topbar, .messages, body > footer, .document-actions, .skip-link { display: none !important; }
+  main.page { max-width: none; margin: 0; padding: 0; }
+  .purchase-document { max-width: none; margin: 0; padding: 0; }
+  .purchase-document a { color: inherit; text-decoration: none; }
+  .purchase-document tr { break-inside: avoid; }
+}

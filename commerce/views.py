@@ -5,7 +5,7 @@ from django.http import HttpResponse
 from django.db.models import Q
 from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.cache import never_cache
-from django.views.decorators.http import require_http_methods, require_POST
+from django.views.decorators.http import require_GET, require_http_methods, require_POST
 from accounts.services import WRITE_ROLES, STOCK_ROLES, membership_required
 from inventory.models import StockReservation
 from inventory.services import StockError
@@ -302,6 +302,17 @@ def purchase_order_list(request):
     page=Paginator(orders,50).get_page(request.GET.get("page"))
     previous_url,next_url=_page_links(request,page)
     return render(request,"commerce/purchase_order_list.html",{"orders":page,"page_obj":page,"previous_url":previous_url,"next_url":next_url})
+
+@membership_required()
+@require_GET
+def purchase_order_document(request,order_id):
+    organization=request.membership.organization
+    order=get_object_or_404(PurchaseOrder.objects.filter(organization=organization).select_related("organization","supplier","location","created_by")
+        .prefetch_related("lines__product__codes"),pk=order_id)
+    response=render(request,"commerce/purchase_order_document.html",{"order":order,"lines":order.lines.all()})
+    response["Cache-Control"]="private, no-store"
+    response["X-Content-Type-Options"]="nosniff"
+    return response
 
 @membership_required(WRITE_ROLES)
 @require_POST
