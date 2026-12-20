@@ -6,7 +6,7 @@ from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.http import require_http_methods, require_POST
 from accounts.services import WRITE_ROLES, membership_required
 from inventory.models import StockBalance
-from .forms import CategoryForm, LocationForm, ProductEditForm, ProductForm
+from .forms import BulkProductEditForm, CategoryForm, LocationForm, ProductEditForm, ProductForm
 from .models import Category, Product, StockLocation
 from .services import CodeConflict, create_product, search_products, update_product
 
@@ -15,7 +15,31 @@ def product_list(request):
     include_archived = request.GET.get("archived") == "1"
     query = request.GET.get("q", "")[:120]
     page = Paginator(search_products(organization=request.membership.organization, query=query, include_archived=include_archived), 50).get_page(request.GET.get("page"))
-    return render(request, "catalog/product_list.html", {"products": page, "page_obj": page, "previous_url": _page_url(request, page, "previous"), "next_url": _page_url(request, page, "next"), "query": query, "include_archived": include_archived})
+    return render(request, "catalog/product_list.html", {"products": page, "page_obj": page, "previous_url": _page_url(request, page, "previous"), "next_url": _page_url(request, page, "next"), "query": query, "include_archived": include_archived, "can_edit": request.membership.role in WRITE_ROLES})
+
+@membership_required(WRITE_ROLES)
+@require_POST
+def product_bulk_edit(request):
+    from django.db import transaction
+    organization=request.membership.organization
+    form=BulkProductEditForm(request.POST,organization=organization)
+    if form.is_valid():
+        selected_ids=list(form.cleaned_data["products"].values_list("pk",flat=True))
+        with transaction.atomic():
+            products=list(Product.objects.select_for_update().filter(organization=organization,is_archived=False,pk__in=selected_ids).order_by("pk"))
+            if len(products)!=len(selected_ids):
+                form.add_error("products","One or more selected products are no longer active in this workspace. Refresh and try again.")
+            else:
+                for product in products:
+                    if form.cleaned_data["category"]:
+                        product.category=form.cleaned_data["category"]
+                    if form.cleaned_data["unit"]:
+                        product.unit=form.cleaned_data["unit"]
+                    product.save(update_fields=("category","unit","updated_at"))
+                messages.success(request,f"Updated {len(products)} product{'s' if len(products)!=1 else ''}. Stock codes and balances were not changed.")
+                return redirect("product_list")
+    selected=list(form.cleaned_data.get("products",[]))
+    return render(request,"catalog/product_bulk_edit.html",{"form":form,"selected_products":selected})
 
 def _page_url(request, page, direction):
     if direction == "previous" and not page.has_previous():

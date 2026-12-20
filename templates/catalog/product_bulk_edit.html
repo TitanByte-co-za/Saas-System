@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}Bulk edit products · StockSystem{% endblock %}
+{% block content %}
+<div class="page-heading"><div><p class="eyebrow">CATALOGUE</p><h1>Bulk edit products</h1><p class="muted">Only the fields you change are applied. Codes and stock balances are left as they are.</p></div></div>
+<section class="panel narrow">
+  <h2>{{ selected_products|length }} selected product{{ selected_products|length|pluralize }}</h2>
+  <ul>{% for product in selected_products %}<li>{{ product.name }} · {{ product.primary_code }}</li>{% endfor %}</ul>
+  <form method="post">{% csrf_token %}
+    {% if form.non_field_errors %}<div class="form-error" role="alert">{{ form.non_field_errors }}</div>{% endif %}
+    {{ form.products }}{% for error in form.products.errors %}<span class="form-error">{{ error }}</span>{% endfor %}
+    {% for field in form %}{% if field.name != 'products' %}<label for="{{ field.id_for_label }}">{{ field.label }}</label>{{ field }}{% if field.help_text %}<small>{{ field.help_text }}</small>{% endif %}{% for error in field.errors %}<span class="form-error">{{ error }}</span>{% endfor %}{% endif %}{% endfor %}
+    <div class="form-actions"><button class="button" type="submit">Apply changes</button><a href="{% url 'product_list' %}">Cancel</a></div>
+  </form>
+</section>
+{% endblock %}

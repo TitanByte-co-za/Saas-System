@@ -59,6 +59,49 @@ class CatalogTests(TestCase):
         response = self.client.get(reverse("product_list"), {"q": "PRIVATE1"})
         self.assertNotContains(response, "Private Part")
 
+    def test_bulk_edit_changes_only_selected_products_and_preserves_codes(self):
+        from inventory.models import StockBalance
+        first=create_product(organization=self.organization,actor=self.user,category=self.category,name="First filter",existing_code="FILTER1")
+        second=create_product(organization=self.organization,actor=self.user,category=self.category,name="Second filter",existing_code="FILTER2")
+        category=Category.objects.create(organization=self.organization,name="Tools",code_prefix="TOL")
+        self.client.force_login(self.user)
+        response=self.client.post(reverse("product_bulk_edit"),{"products":[first.pk,second.pk],"category":category.pk,"unit":"box"})
+        self.assertRedirects(response,reverse("product_list"))
+        first.refresh_from_db(); second.refresh_from_db()
+        self.assertEqual(first.category_id,category.pk); self.assertEqual(first.unit,"box")
+        self.assertEqual(second.category_id,category.pk); self.assertEqual(second.unit,"box")
+        self.assertEqual(first.primary_code,"FILTER1"); self.assertEqual(second.primary_code,"FILTER2")
+        self.assertFalse(StockBalance.objects.filter(product__in=(first,second)).exists())
+        unchanged=create_product(organization=self.organization,actor=self.user,category=self.category,name="Third filter",existing_code="FILTER3")
+        response=self.client.post(reverse("product_bulk_edit"),{"products":[first.pk,unchanged.pk],"unit":""})
+        self.assertEqual(response.status_code,200)
+        unchanged.refresh_from_db()
+        self.assertEqual(unchanged.category_id,self.category.pk)
+
+    def test_bulk_edit_rejects_foreign_and_archived_products_without_changes(self):
+        foreign=Organization.objects.create(name="Foreign")
+        foreign_user=User.objects.create_user(username="foreign-owner",password="test-pass-12345")
+        Membership.objects.create(user=foreign_user,organization=foreign,role=Membership.Role.OWNER)
+        foreign_category=Category.objects.create(organization=foreign,name="Tools",code_prefix="TOL")
+        foreign_product=create_product(organization=foreign,actor=foreign_user,category=foreign_category,name="Private tool")
+        own=create_product(organization=self.organization,actor=self.user,category=self.category,name="Local tool")
+        own.is_archived=True; own.save(update_fields=("is_archived",))
+        self.client.force_login(self.user)
+        for product in (foreign_product,own):
+            response=self.client.post(reverse("product_bulk_edit"),{"products":[product.pk],"unit":"carton"})
+            self.assertEqual(response.status_code,200)
+        own.refresh_from_db()
+        self.assertEqual(own.unit,"each")
+
+    def test_read_only_members_cannot_bulk_edit_products(self):
+        product=create_product(organization=self.organization,actor=self.user,category=self.category,name="Read only part")
+        Membership.objects.filter(user=self.user,organization=self.organization).update(role=Membership.Role.READ_ONLY)
+        self.client.force_login(self.user)
+        response=self.client.post(reverse("product_bulk_edit"),{"products":[product.pk],"unit":"box"})
+        self.assertRedirects(response,reverse("dashboard"))
+        product.refresh_from_db()
+        self.assertEqual(product.unit,"each")
+
     def test_archive_and_restore_preserve_product_identity_and_codes(self):
         product = create_product(organization=self.organization, actor=self.user, category=self.category, name="Oil Filter")
         self.client.force_login(self.user)

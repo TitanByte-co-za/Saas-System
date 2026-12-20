@@ -51,6 +51,8 @@ h2 { font-size: 1.15rem; margin-bottom: .3rem; }
 form p { margin-bottom: 1rem; }
 video[data-camera-video] { display: block; width: min(100%, 480px); margin-top: .75rem; border-radius: 8px; background: #17232c; }
 video[data-camera-video][hidden] { display: none; }
+.product-select { width: auto; min-height: 24px; padding: 0; }
+.bulk-actions { align-items: center; padding: .8rem 1rem; }
 form label { display: block; font-size: .9rem; font-weight: 650; margin: .8rem 0 .3rem; }
 input, select, textarea { width: 100%; border: 1px solid #b9c6d1; border-radius: 7px; background: white; min-height: 42px; padding: .58rem .65rem; color: var(--ink); font: inherit; }
 textarea { min-height: 88px; resize: vertical; }

@@ -1,7 +1,7 @@
 import re
 from django import forms
 from .codes import validate_code
-from .models import Category, StockLocation
+from .models import Category, Product, StockLocation
 
 class CategoryForm(forms.ModelForm):
     class Meta:
@@ -74,6 +74,27 @@ class ProductEditForm(forms.Form):
         if self.primary_code in values:
             raise forms.ValidationError("The primary code cannot also be an alternate code.")
         return values
+
+class BulkProductEditForm(forms.Form):
+    products = forms.ModelMultipleChoiceField(queryset=Product.objects.none(), widget=forms.MultipleHiddenInput)
+    category = forms.ModelChoiceField(queryset=Category.objects.none(), required=False, empty_label="Leave unchanged")
+    unit = forms.CharField(max_length=24, required=False, help_text="Leave blank to keep each product's current unit.")
+    def __init__(self, *args, organization, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["products"].queryset = Product.objects.filter(organization=organization,is_archived=False).order_by("pk")
+        self.fields["category"].queryset = Category.objects.filter(organization=organization)
+    def clean_products(self):
+        products=self.cleaned_data["products"]
+        if products.count()>50:
+            raise forms.ValidationError("Select no more than 50 products at a time.")
+        return products
+    def clean_unit(self):
+        return self.cleaned_data.get("unit", "").strip()
+    def clean(self):
+        cleaned=super().clean()
+        if not cleaned.get("category") and not cleaned.get("unit"):
+            self.add_error(None,"Choose a category or unit change to apply.")
+        return cleaned
 
 class LocationForm(forms.ModelForm):
     class Meta:
