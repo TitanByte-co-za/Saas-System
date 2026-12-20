@@ -104,14 +104,15 @@ def _read_records(content, filename):
         raise ImportValidationError("The file has a header but no product rows.")
     return records
 
-def _validate_records(organization, records):
+def _validate_records(organization, records, row_numbers=None):
     categories = {item.name.casefold(): item for item in Category.objects.filter(organization=organization)}
     locations = {item.code.upper(): item for item in StockLocation.objects.filter(organization=organization, is_active=True)}
     existing_codes = set(ProductCode.objects.filter(organization=organization).values_list("code", flat=True))
     seen_codes = {}
     product_groups = {}
     staged = []
-    for row_number, data in enumerate(records, start=2):
+    for index, data in enumerate(records):
+        row_number = row_numbers[index] if row_numbers else index + 2
         errors = []
         raw_name = data.get("product_name", "").strip()
         name = raw_name[:200]
@@ -222,6 +223,12 @@ def _validate_records(organization, records):
             "location_code": location.code if location else location_code,
             "location_id": location.pk if location else None, "unit": (data.get("unit", "each") or "each")[:24],
             "description": description, "is_archived": is_archived, "group_key": group_key,
+            # Keep original canonical text so a correction to one field cannot
+            # accidentally erase another field's overlength validation error.
+            "raw_values": {key: data.get(key, "") for key in (
+                "product_name", "category", "stock_code", "alternate_codes", "unit",
+                "description", "is_archived", "location_code", "quantity",
+            )},
         }, "errors": errors})
     return staged
 
@@ -288,6 +295,48 @@ def commit_import(*, organization, actor, batch_id):
     batch.completed_at = timezone.now()
     batch.save(update_fields=("status", "completed_at"))
     return batch, True
+
+
+@transaction.atomic
+def correct_import_row(*, organization, actor, batch_id, row_id, values):
+    """Correct one staged row, then recalculate validation for the whole batch."""
+    roles = (Membership.Role.OWNER, Membership.Role.ADMIN, Membership.Role.MANAGER)
+    if not Membership.objects.filter(organization=organization, user=actor, is_active=True, role__in=roles).exists():
+        raise ImportValidationError("An active catalog manager membership is required.")
+    batch = ImportBatch.objects.select_for_update().filter(organization=organization, pk=batch_id).first()
+    if batch is None:
+        raise ImportValidationError("Import preview was not found.")
+    if batch.status != ImportBatch.Status.PREVIEW:
+        raise ImportValidationError("Completed imports cannot be changed.")
+    rows = list(batch.rows.select_for_update().order_by("row_number"))
+    target = next((row for row in rows if row.pk == row_id), None)
+    if target is None:
+        raise ImportValidationError("Import row was not found.")
+    if any(row.errors and not isinstance(row.data.get("raw_values"), dict) for row in rows):
+        raise ImportValidationError("This older preview cannot be corrected safely. Upload the original file again for a fresh preview.")
+
+    records = []
+    for row in rows:
+        data = row.data
+        raw_values = data.get("raw_values")
+        records.append(raw_values if isinstance(raw_values, dict) else {
+            "product_name": data.get("product_name", ""),
+            "category": data.get("category_name", ""),
+            "stock_code": data.get("stock_code", ""),
+            "alternate_codes": "|".join(data.get("alternate_codes", [])),
+            "unit": data.get("unit", "each"),
+            "description": data.get("description", ""),
+            "is_archived": "true" if data.get("is_archived") else "false",
+            "location_code": data.get("location_code", ""),
+            "quantity": data.get("quantity", "0"),
+        })
+    records[rows.index(target)] = values
+    validated = _validate_records(organization, records, row_numbers=[row.row_number for row in rows])
+    for row, result in zip(rows, validated):
+        row.data = result["data"]
+        row.errors = result["errors"]
+    ImportRow.objects.bulk_update(rows, ("data", "errors"))
+    return target
 
 def csv_safe(value):
     text = str(value if value is not None else "")

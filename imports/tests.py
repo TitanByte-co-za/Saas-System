@@ -12,7 +12,7 @@ from catalog.services import create_product
 from inventory.models import StockBalance, StockTransaction
 from inventory.services import apply_stock_transaction
 from .models import ImportBatch
-from .services import csv_safe
+from .services import ImportValidationError, csv_safe, correct_import_row
 
 class ProductImportTests(TestCase):
     def setUp(self):
@@ -56,6 +56,80 @@ class ProductImportTests(TestCase):
         self.assertEqual(response.status_code, 302)
         self.assertEqual(ImportBatch.objects.get(pk=batch.pk).status, ImportBatch.Status.PREVIEW)
         self.assertFalse(Product.objects.exists())
+
+    def test_preview_row_can_be_corrected_revalidated_and_committed(self):
+        response=self.upload_csv("product_name,category,stock_code,location_code,quantity\nOil Filter,Unknown,FILTER1,MAIN,4\n")
+        batch=ImportBatch.objects.get(organization=self.organization)
+        row=batch.rows.get()
+        self.assertTrue(row.errors)
+        response=self.client.post(reverse("import_row_edit",args=(batch.pk,row.pk)),{
+            "product_name":"Oil Filter","category":"Filters","stock_code":"FILTER1",
+            "alternate_codes":"","unit":"each","description":"","is_archived":"false",
+            "location_code":"MAIN","quantity":"4",
+        })
+        self.assertEqual(response.status_code,302)
+        row.refresh_from_db()
+        self.assertEqual(row.errors,[])
+        self.assertEqual(row.data["category_name"],"Filters")
+        self.client.post(reverse("import_commit",args=(batch.pk,)))
+        self.assertEqual(ImportBatch.objects.get(pk=batch.pk).status,ImportBatch.Status.COMPLETED)
+        product=Product.objects.get(organization=self.organization)
+        self.assertEqual(StockBalance.objects.get(product=product).on_hand,Decimal("4.000"))
+
+    def test_correction_does_not_clear_unrelated_overlength_error(self):
+        long_name="X"*201
+        self.upload_csv(f"product_name,category\n{long_name},Missing\n")
+        batch=ImportBatch.objects.get(organization=self.organization)
+        row=batch.rows.get()
+        self.assertTrue(any("Product name" in error for error in row.errors))
+        payload={"product_name":long_name,"category":"Filters","stock_code":"","alternate_codes":"",
+                 "unit":"each","description":"","is_archived":"false","location_code":"","quantity":"0"}
+        self.client.post(reverse("import_row_edit",args=(batch.pk,row.pk)),payload)
+        row.refresh_from_db()
+        self.assertTrue(any("Product name" in error for error in row.errors))
+        payload["product_name"]=long_name[:200]
+        self.client.post(reverse("import_row_edit",args=(batch.pk,row.pk)),payload)
+        row.refresh_from_db()
+        self.assertEqual(row.errors,[])
+        self.assertEqual(row.data["product_name"],long_name[:200])
+
+    def test_correction_preserves_archived_alias_values(self):
+        self.upload_csv("product_name,category,is_archived\nOld Filter,Filters,yes\n")
+        batch=ImportBatch.objects.get(organization=self.organization)
+        row=batch.rows.get()
+        url=reverse("import_row_edit",args=(batch.pk,row.pk))
+        response=self.client.get(url)
+        self.assertEqual(response.context["form"].initial["is_archived"],"true")
+        self.client.post(url,{"product_name":"Old Filter","category":"Filters","stock_code":"","alternate_codes":"",
+            "unit":"each","description":"","is_archived":"true","location_code":"","quantity":"0"})
+        self.client.post(reverse("import_commit",args=(batch.pk,)))
+        self.assertTrue(Product.objects.get(organization=self.organization).is_archived)
+
+    def test_legacy_invalid_preview_requires_fresh_upload_for_safe_correction(self):
+        self.upload_csv("product_name,category\nOil Filter,Missing\n")
+        batch=ImportBatch.objects.get(organization=self.organization)
+        row=batch.rows.get()
+        row.data.pop("raw_values")
+        row.save(update_fields=("data",))
+        with self.assertRaisesMessage(ImportValidationError,"cannot be corrected safely"):
+            correct_import_row(organization=self.organization,actor=self.user,batch_id=batch.pk,row_id=row.pk,values={"category":"Filters"})
+
+    def test_row_correction_is_tenant_and_status_scoped(self):
+        self.upload_csv("product_name,category\nOil Filter,Filters\n")
+        batch=ImportBatch.objects.get(organization=self.organization)
+        row=batch.rows.get()
+        other=Organization.objects.create(name="Other tenant")
+        other_user=User.objects.create_user(username="import-other",password="test-pass-12345")
+        Membership.objects.create(user=other_user,organization=other,role=Membership.Role.OWNER)
+        self.client.force_login(other_user)
+        self.assertEqual(self.client.get(reverse("import_row_edit",args=(batch.pk,row.pk))).status_code,404)
+        self.client.force_login(self.user)
+        self.client.post(reverse("import_commit",args=(batch.pk,)))
+        response=self.client.post(reverse("import_row_edit",args=(batch.pk,row.pk)),{
+            "product_name":"Changed","category":"Filters","stock_code":"","alternate_codes":"",
+            "unit":"each","description":"","is_archived":"false","location_code":"","quantity":"0",
+        })
+        self.assertContains(response,"Completed imports cannot be changed.")
 
     def test_xlsx_preview_and_tenant_scoped_batch_access(self):
         workbook = Workbook()

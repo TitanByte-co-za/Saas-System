@@ -6,9 +6,9 @@ from django.utils.text import get_valid_filename
 from django.views.decorators.http import require_GET, require_http_methods, require_POST
 from accounts.services import WRITE_ROLES, membership_required
 from catalog.models import Product
-from .forms import ImportUploadForm
-from .models import ImportBatch
-from .services import ImportValidationError, commit_import, csv_safe, preview_import
+from .forms import ImportRowCorrectionForm, ImportUploadForm
+from .models import ImportBatch, ImportRow
+from .services import ImportValidationError, commit_import, correct_import_row, csv_safe, preview_import
 
 @membership_required(WRITE_ROLES)
 @require_http_methods(["GET", "POST"])
@@ -29,6 +29,43 @@ def import_upload(request):
 def import_detail(request, batch_id):
     batch = get_object_or_404(ImportBatch.objects.prefetch_related("rows"), organization=request.membership.organization, pk=batch_id)
     return render(request, "imports/detail.html", {"batch": batch})
+
+@membership_required(WRITE_ROLES)
+@require_http_methods(["GET", "POST"])
+def import_row_edit(request, batch_id, row_id):
+    organization = request.membership.organization
+    batch = get_object_or_404(ImportBatch, organization=organization, pk=batch_id)
+    row = get_object_or_404(ImportRow, batch=batch, pk=row_id)
+    data = row.data
+    raw_values = data.get("raw_values") if isinstance(data.get("raw_values"), dict) else {}
+    archived_value = str(raw_values.get("is_archived", "true" if data.get("is_archived") else "false")).strip().casefold()
+    if archived_value in {"true", "yes", "1"}:
+        archived_choice = "true"
+    elif archived_value in {"false", "no", "0", ""}:
+        archived_choice = "false"
+    else:
+        archived_choice = ""
+    initial = {
+        "product_name": raw_values.get("product_name", data.get("product_name", "")),
+        "category": raw_values.get("category", data.get("category_name", "")),
+        "stock_code": raw_values.get("stock_code", data.get("stock_code", "")),
+        "alternate_codes": raw_values.get("alternate_codes", "|".join(data.get("alternate_codes", []))),
+        "unit": raw_values.get("unit", data.get("unit", "each")),
+        "description": raw_values.get("description", data.get("description", "")),
+        "is_archived": archived_choice,
+        "location_code": raw_values.get("location_code", data.get("location_code", "")),
+        "quantity": raw_values.get("quantity", data.get("quantity", "0")),
+    }
+    form = ImportRowCorrectionForm(request.POST or None, initial=initial)
+    if request.method == "POST" and form.is_valid():
+        try:
+            correct_import_row(organization=organization, actor=request.user, batch_id=batch.pk, row_id=row.pk, values=form.cleaned_data)
+        except ImportValidationError as error:
+            form.add_error(None, str(error))
+        else:
+            messages.success(request, "Row saved. Every row in the preview was checked again.")
+            return redirect("import_detail", batch_id=batch.pk)
+    return render(request, "imports/row_edit.html", {"batch": batch, "row": row, "form": form})
 
 @membership_required(WRITE_ROLES)
 @require_POST

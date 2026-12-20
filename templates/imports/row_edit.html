@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block title %}Correct import row · StockSystem{% endblock %}
+{% block content %}
+<div class="page-heading"><div><p class="eyebrow">DATA PORTABILITY · ROW {{ row.row_number }}</p><h1>Correct import row</h1><p class="muted">Changes stay in this preview. The whole batch is checked again before it can be committed.</p></div><a class="button secondary" href="{% url 'import_detail' batch.id %}">Back to preview</a></div>
+<section class="panel narrow">
+  {% if form.non_field_errors %}<div class="form-error" role="alert">{{ form.non_field_errors }}</div>{% endif %}
+  <form method="post">{% csrf_token %}
+    {% for field in form %}<label for="{{ field.id_for_label }}">{{ field.label }}</label>{{ field }}{% for error in field.errors %}<span class="form-error">{{ error }}</span>{% endfor %}{% if field.help_text %}<p class="muted">{{ field.help_text }}</p>{% endif %}{% endfor %}
+    <button class="button">Save and revalidate</button>
+  </form>
+</section>
+{% endblock %}
