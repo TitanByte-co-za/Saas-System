@@ -5,6 +5,7 @@ from django.db.models import Max
 from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.http import require_http_methods
 from accounts.services import STOCK_ROLES, membership_required
+from catalog.models import ProductCode
 from .forms import StockTransactionForm
 from .models import StockBalance, StockMovement, StockTransaction
 from .services import StockError, apply_stock_transaction, stock_availability_queryset
@@ -144,6 +145,7 @@ def stocktake_detail(request, stocktake_id):
     from .models import Stocktake, StocktakeLine
     from .stocktakes import StockError, record_stocktake_count, record_stocktake_counts, post_stocktake, cancel_stocktake, restart_stocktake
     organization = request.membership.organization
+    focus_line_id = None
     stocktake = get_object_or_404(Stocktake.objects.select_related("location"), organization=organization, pk=stocktake_id)
     if request.method == "POST":
         action = request.POST.get("action")
@@ -202,6 +204,25 @@ def stocktake_detail(request, stocktake_id):
             else:
                 messages.success(request, "The old count was saved as cancelled and a fresh stocktake snapshot is ready.")
                 return redirect("stocktake_detail", stocktake_id=restarted.pk)
+        elif action == "scan_lookup":
+            if request.membership.role not in ("owner", "admin", "manager", "staff"):
+                messages.error(request, "An active stock operator membership is required to count stock.")
+            else:
+                scan_code = "".join(request.POST.get("scan_code", "").split()).upper()
+                product_code = ProductCode.objects.filter(
+                    organization=organization, code=scan_code,
+                    product__organization=organization, product__is_archived=False,
+                ).select_related("product").first() if scan_code else None
+                line = StocktakeLine.objects.filter(stocktake=stocktake, product_id=getattr(product_code, "product_id", None)).first()
+                if product_code is None:
+                    messages.error(request, "No active product has that code in this workspace.")
+                elif line is None:
+                    messages.error(request, "This product is not part of the current stocktake.")
+                elif stocktake.status != Stocktake.Status.OPEN:
+                    messages.error(request, "Only open stocktakes can be counted.")
+                else:
+                    focus_line_id = line.pk
+                    messages.success(request, f"{line.product.name} found. Enter the physical quantity and save the count.")
     lines = list(StocktakeLine.objects.filter(stocktake=stocktake).select_related("product").order_by("product__name"))
     counted = sum(line.counted_quantity is not None for line in lines)
     current_balances = dict(StockBalance.objects.filter(organization=organization, location=stocktake.location).values_list("product_id", "on_hand"))
@@ -224,4 +245,5 @@ def stocktake_detail(request, stocktake_id):
         "can_count": request.membership.role in ("owner", "admin", "manager", "staff"),
         "can_post": request.membership.role in ("owner", "admin", "manager"),
         "stale": stale,
+        "focus_line_id": focus_line_id,
     })

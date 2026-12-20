@@ -7,7 +7,7 @@ from django.contrib.auth.models import User
 from django.test import Client, TestCase, TransactionTestCase, skipUnlessDBFeature
 from django.urls import reverse
 from accounts.models import Membership, Organization
-from catalog.models import Category, Product, StockLocation
+from catalog.models import Category, Product, ProductCode, StockLocation
 from catalog.services import create_product
 from .models import StockBalance, StockMovement, StockTransaction, StockReservation, ReorderRule, Stocktake, StocktakeLine
 from .services import IdempotencyConflict, InsufficientStock, StockError, apply_stock_transaction, reorder_recommendations
@@ -294,6 +294,34 @@ class StocktakeTests(TestCase):
         response=self.client.get(reverse("stocktake_detail",args=[old.pk]))
         self.assertTrue(response.context["stale"])
         self.assertContains(response,"Restart with current stock")
+
+    def test_stocktake_scan_lookup_jumps_to_tenant_product_count(self):
+        self.client.force_login(self.user)
+        stocktake=create_stocktake(organization=self.org,actor=self.user,location_id=self.location.pk)
+        line=stocktake.lines.get(product=self.product)
+        ProductCode.objects.create(organization=self.org,product=self.product,code="ALT-FILTER",is_primary=False)
+        url=reverse("stocktake_detail",args=[stocktake.pk])
+        for code in (self.product.primary_code," alt-filter "):
+            response=self.client.post(url,{"action":"scan_lookup","scan_code":code})
+            self.assertEqual(response.status_code,200)
+            self.assertEqual(response.context["focus_line_id"],line.pk)
+            self.assertContains(response,f'id="count-{line.pk}"')
+        self.assertIsNone(line.counted_quantity)
+
+    def test_stocktake_scan_lookup_rejects_foreign_and_unlisted_products(self):
+        self.client.force_login(self.user)
+        stocktake=create_stocktake(organization=self.org,actor=self.user,location_id=self.location.pk)
+        other=Organization.objects.create(name="Foreign scan tenant")
+        other_user=User.objects.create_user(username="foreign-scan-owner",password="test-pass-12345")
+        Membership.objects.create(user=other_user,organization=other,role=Membership.Role.OWNER)
+        foreign_category=Category.objects.create(organization=other,name="Parts",code_prefix="FOR")
+        foreign_product=create_product(organization=other,actor=other_user,category=foreign_category,name="Foreign item")
+        url=reverse("stocktake_detail",args=[stocktake.pk])
+        response=self.client.post(url,{"action":"scan_lookup","scan_code":foreign_product.primary_code})
+        self.assertContains(response,"No active product has that code in this workspace.")
+        unlisted=create_product(organization=self.org,actor=self.user,category=self.product.category,name="Added after count")
+        response=self.client.post(url,{"action":"scan_lookup","scan_code":unlisted.primary_code})
+        self.assertContains(response,"This product is not part of the current stocktake.")
 
     def test_stocktake_is_tenant_scoped_and_staff_cannot_post(self):
         stocktake=create_stocktake(organization=self.org,actor=self.user,location_id=self.location.pk)
