@@ -1,9 +1,12 @@
 import uuid
+import csv
+import io
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 from threading import Barrier
 from django.db import connections
 from django.contrib.auth.models import User
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import Client, TestCase, TransactionTestCase, skipUnlessDBFeature
 from django.urls import reverse
 from accounts.models import Membership, Organization
@@ -11,7 +14,8 @@ from catalog.models import Category, Product, ProductCode, StockLocation
 from catalog.services import create_product
 from .models import StockBalance, StockMovement, StockTransaction, StockReservation, ReorderRule, ReorderAlert, Stocktake, StocktakeLine
 from .services import IdempotencyConflict, InsufficientStock, StockError, apply_stock_transaction, reorder_recommendations
-from .stocktakes import create_stocktake, record_stocktake_count, record_stocktake_counts, post_stocktake, restart_stocktake
+from .stocktakes import create_stocktake, record_stocktake_count, record_stocktake_counts, post_stocktake, restart_stocktake, cancel_stocktake
+from .stocktake_csv import WORKSHEET_COLUMNS, record_stocktake_csv_counts, stocktake_worksheet_csv
 
 class InventoryTests(TestCase):
     def setUp(self):
@@ -271,6 +275,96 @@ class StocktakeTests(TestCase):
         self.location=StockLocation.objects.create(organization=self.org,name="Main",code="MAIN")
         apply_stock_transaction(organization=self.org,actor=self.user,product_id=self.product.pk,kind="receive",changes=[(self.location,Decimal("10"))],reason="Opening",idempotency_key=uuid.uuid4())
 
+    def worksheet(self,stocktake,*rows):
+        output=io.StringIO(newline="")
+        writer=csv.writer(output); writer.writerow(WORKSHEET_COLUMNS)
+        writer.writerows(rows)
+        return output.getvalue().encode()
+
+    def test_stocktake_worksheet_export_and_csv_import_save_partial_counts_without_posting(self):
+        stocktake=create_stocktake(organization=self.org,actor=self.user,location_id=self.location.pk)
+        self.client.force_login(self.user)
+        exported=self.client.get(reverse("stocktake_worksheet_export",args=(stocktake.pk,)))
+        self.assertEqual(exported.status_code,200)
+        self.assertEqual(exported["Cache-Control"],"private, no-store")
+        self.assertIn("attachment",exported["Content-Disposition"])
+        rows=list(csv.reader(io.StringIO(exported.content.decode())))
+        self.assertEqual(rows[0],list(WORKSHEET_COLUMNS))
+        rows[1][-1]="8.5"
+        completed=io.StringIO(newline=""); csv.writer(completed).writerows(rows)
+        upload=SimpleUploadedFile("count.csv",completed.getvalue().encode(),content_type="text/csv")
+        response=self.client.post(reverse("stocktake_detail",args=(stocktake.pk,)),{"action":"import_worksheet","worksheet":upload})
+        self.assertRedirects(response,reverse("stocktake_detail",args=(stocktake.pk,)))
+        self.assertEqual(stocktake.lines.get(product=self.product).counted_quantity,Decimal("8.500"))
+        self.assertEqual(StockMovement.objects.filter(organization=self.org).count(),1)
+
+    def test_stocktake_worksheet_export_neutralizes_formula_text_and_is_tenant_scoped(self):
+        product=create_product(organization=self.org,actor=self.user,category=self.product.category,name="=1+1",existing_code="FORMULA1")
+        stocktake=create_stocktake(organization=self.org,actor=self.user,location_id=self.location.pk)
+        self.client.force_login(self.user)
+        response=self.client.get(reverse("stocktake_worksheet_export",args=(stocktake.pk,)))
+        rows=list(csv.reader(io.StringIO(response.content.decode())))
+        matching=[row for row in rows[1:] if row[1]=="FORMULA1"]
+        self.assertEqual(matching[0][2],"'=1+1")
+        other=Organization.objects.create(name="Private stocktake")
+        other_user=User.objects.create_user(username="private-stocktake",password="test-pass-12345")
+        Membership.objects.create(user=other_user,organization=other,role=Membership.Role.OWNER)
+        foreign_location=StockLocation.objects.create(organization=other,name="Private",code="PRIVATE")
+        foreign=create_stocktake(organization=other,actor=other_user,location_id=foreign_location.pk)
+        self.assertEqual(self.client.get(reverse("stocktake_worksheet_export",args=(foreign.pk,))).status_code,404)
+
+    def test_stocktake_worksheet_rejects_newer_saved_count_but_accepts_an_edit_of_current_baseline(self):
+        stocktake=create_stocktake(organization=self.org,actor=self.user,location_id=self.location.pk)
+        downloaded=list(csv.reader(io.StringIO(stocktake_worksheet_csv(organization=self.org,stocktake=stocktake))))
+        downloaded[1][-1]="8"
+        stale_file=io.StringIO(newline=""); csv.writer(stale_file).writerows(downloaded)
+        record_stocktake_count(organization=self.org,actor=self.user,line_id=stocktake.lines.get(product=self.product).pk,raw_quantity="7")
+        with self.assertRaisesMessage(StockError,"older saved count"):
+            record_stocktake_csv_counts(organization=self.org,actor=self.user,stocktake_id=stocktake.pk,content=stale_file.getvalue().encode())
+        current=list(csv.reader(io.StringIO(stocktake_worksheet_csv(organization=self.org,stocktake=stocktake))))
+        self.assertEqual(current[1][-2],"7.000")
+        current[1][-1]="8"
+        fresh_file=io.StringIO(newline=""); csv.writer(fresh_file).writerows(current)
+        record_stocktake_csv_counts(organization=self.org,actor=self.user,stocktake_id=stocktake.pk,content=fresh_file.getvalue().encode())
+        self.assertEqual(stocktake.lines.get(product=self.product).counted_quantity,Decimal("8"))
+
+    def test_stocktake_worksheet_rejects_duplicate_unknown_unlisted_and_bad_rows_atomically(self):
+        stocktake=create_stocktake(organization=self.org,actor=self.user,location_id=self.location.pk)
+        other=create_product(organization=self.org,actor=self.user,category=self.product.category,name="Added later",existing_code="LATER1")
+        valid=(str(stocktake.pk),self.product.primary_code,self.product.name,self.product.unit,"10.000","","5")
+        duplicate=(str(stocktake.pk),self.product.primary_code,self.product.name,self.product.unit,"10.000","","6")
+        ProductCode.objects.create(organization=self.org,product=self.product,code="ALT-FILTER",is_primary=False)
+        duplicate_alias=(str(stocktake.pk),"ALT-FILTER",self.product.name,self.product.unit,"10.000","","7")
+        unknown=(str(stocktake.pk),"UNKNOWN1","Unknown","each","0","","3")
+        unlisted=(str(stocktake.pk),other.primary_code,other.name,other.unit,"0","","4")
+        bad_count=(str(stocktake.pk),self.product.primary_code,self.product.name,self.product.unit,"10.000","","1.0000")
+        for rows in ((valid,duplicate),(valid,duplicate_alias),(valid,unknown),(valid,unlisted),(valid,bad_count)):
+            with self.assertRaises(StockError,msg=repr(rows)):
+                record_stocktake_csv_counts(organization=self.org,actor=self.user,stocktake_id=stocktake.pk,content=self.worksheet(stocktake,*rows))
+            self.assertIsNone(stocktake.lines.get(product=self.product).counted_quantity)
+
+    def test_stocktake_worksheet_rejects_other_stocktake_or_stale_snapshot(self):
+        stocktake=create_stocktake(organization=self.org,actor=self.user,location_id=self.location.pk)
+        row=(str(stocktake.pk+1),self.product.primary_code,self.product.name,self.product.unit,"10.000","","9")
+        with self.assertRaisesMessage(StockError,"different stocktake"):
+            record_stocktake_csv_counts(organization=self.org,actor=self.user,stocktake_id=stocktake.pk,content=self.worksheet(stocktake,row))
+        apply_stock_transaction(organization=self.org,actor=self.user,product_id=self.product.pk,kind="receive",changes=[(self.location,Decimal("1"))],reason="Receipt during count",idempotency_key=uuid.uuid4())
+        row=(str(stocktake.pk),self.product.primary_code,self.product.name,self.product.unit,"10.000","","9")
+        with self.assertRaisesMessage(StockError,"Stock changed"):
+            record_stocktake_csv_counts(organization=self.org,actor=self.user,stocktake_id=stocktake.pk,content=self.worksheet(stocktake,row))
+        self.assertIsNone(stocktake.lines.get(product=self.product).counted_quantity)
+
+    def test_stocktake_worksheet_requires_stock_role_and_open_count(self):
+        stocktake=create_stocktake(organization=self.org,actor=self.user,location_id=self.location.pk)
+        row=(str(stocktake.pk),self.product.primary_code,self.product.name,self.product.unit,"10.000","","9")
+        Membership.objects.filter(organization=self.org,user=self.user).update(role=Membership.Role.READ_ONLY)
+        with self.assertRaises(StockError):
+            record_stocktake_csv_counts(organization=self.org,actor=self.user,stocktake_id=stocktake.pk,content=self.worksheet(stocktake,row))
+        Membership.objects.filter(organization=self.org,user=self.user).update(role=Membership.Role.OWNER)
+        cancel_stocktake(organization=self.org,actor=self.user,stocktake_id=stocktake.pk)
+        with self.assertRaisesMessage(StockError,"Only open stocktakes"):
+            record_stocktake_csv_counts(organization=self.org,actor=self.user,stocktake_id=stocktake.pk,content=self.worksheet(stocktake,row))
+
     def test_variance_posts_once_to_audited_ledger_and_zero_variance_has_no_movement(self):
         create_product(organization=self.org,actor=self.user,category=self.product.category,name="Unstocked part")
         stocktake=create_stocktake(organization=self.org,actor=self.user,location_id=self.location.pk)
@@ -513,6 +607,43 @@ class InventoryConcurrencyTests(TransactionTestCase):
         self.assertEqual(Stocktake.objects.get(pk=stocktake.pk).status,Stocktake.Status.POSTED)
         self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,Decimal("3.000"))
         self.assertEqual(StockTransaction.objects.filter(reason=f"Stocktake #{stocktake.pk} variance").count(),1)
+
+    @skipUnlessDBFeature("has_select_for_update")
+    def test_concurrent_worksheet_import_and_receipt_preserve_stale_count_safeguard(self):
+        stocktake=create_stocktake(organization=self.organization,actor=self.user,location_id=self.location.pk)
+        worksheet=list(csv.reader(io.StringIO(stocktake_worksheet_csv(organization=self.organization,stocktake=stocktake))))
+        worksheet[1][-1]="4"
+        content=io.StringIO(newline="")
+        csv.writer(content).writerows(worksheet)
+        barrier=Barrier(2)
+        def import_count():
+            try:
+                barrier.wait(timeout=10)
+                record_stocktake_csv_counts(organization=self.organization,actor=self.user,stocktake_id=stocktake.pk,content=content.getvalue().encode())
+                return True
+            except StockError:
+                return False
+            finally:
+                connections.close_all()
+        def receive():
+            try:
+                barrier.wait(timeout=10)
+                apply_stock_transaction(organization=self.organization,actor=self.user,product_id=self.product.pk,kind="receive",changes=[(self.location,Decimal("1"))],reason="Receipt during count",idempotency_key=uuid.uuid4())
+                return True
+            finally:
+                connections.close_all()
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            import_future=executor.submit(import_count)
+            receive_future=executor.submit(receive)
+            imported,received=import_future.result(),receive_future.result()
+        self.assertTrue(received)
+        self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,Decimal("6.000"))
+        self.assertIsNone(Stocktake.objects.get(pk=stocktake.pk).posted_at)
+        saved_count=StocktakeLine.objects.get(stocktake=stocktake,product=self.product).counted_quantity
+        self.assertEqual(saved_count,Decimal("4.000") if imported else None)
+        if imported:
+            with self.assertRaisesMessage(StockError,"Stock moved after the count began"):
+                post_stocktake(organization=self.organization,actor=self.user,stocktake_id=stocktake.pk)
 
     def test_concurrent_reorder_reconciliation_creates_one_active_alert(self):
         from .alerts import reconcile_reorder_alerts

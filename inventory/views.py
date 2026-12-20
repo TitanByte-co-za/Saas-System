@@ -2,12 +2,13 @@ from django.contrib import messages
 from django.core.paginator import Paginator
 from django.db import IntegrityError
 from django.db.models import Max
+from django.http import HttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.http import require_http_methods, require_POST
 from accounts.services import STOCK_ROLES, membership_required
 from catalog.models import ProductCode
 from .forms import StockTransactionForm
-from .models import StockBalance, StockMovement, StockTransaction
+from .models import StockBalance, StockMovement, Stocktake, StockTransaction
 from .services import StockError, apply_stock_transaction, stock_availability_queryset
 
 @membership_required()
@@ -240,6 +241,21 @@ def stocktake_detail(request, stocktake_id):
                 else:
                     focus_line_id = line.pk
                     messages.success(request, f"{line.product.name} found. Enter the physical quantity and save the count.")
+        elif action == "import_worksheet":
+            uploaded=request.FILES.get("worksheet")
+            if uploaded is None:
+                messages.error(request,"Choose a completed stocktake CSV worksheet first.")
+            elif uploaded.size>5*1024*1024:
+                messages.error(request,"Stocktake worksheets can be no larger than 5 MB.")
+            else:
+                from .stocktake_csv import record_stocktake_csv_counts
+                try:
+                    saved=record_stocktake_csv_counts(organization=organization,actor=request.user,stocktake_id=stocktake.pk,content=uploaded.read())
+                except StockError as error:
+                    messages.error(request,str(error))
+                else:
+                    messages.success(request,f"Imported {saved} physical count{'s' if saved!=1 else ''}. Blank worksheet rows were left unchanged.")
+                    return redirect("stocktake_detail",stocktake_id=stocktake.pk)
     lines = list(StocktakeLine.objects.filter(stocktake=stocktake).select_related("product").order_by("product__name"))
     counted = sum(line.counted_quantity is not None for line in lines)
     current_balances = dict(StockBalance.objects.filter(organization=organization, location=stocktake.location).values_list("product_id", "on_hand"))
@@ -264,3 +280,14 @@ def stocktake_detail(request, stocktake_id):
         "stale": stale,
         "focus_line_id": focus_line_id,
     })
+
+@membership_required()
+@require_http_methods(["GET"])
+def stocktake_worksheet_export(request,stocktake_id):
+    stocktake=get_object_or_404(Stocktake,organization=request.membership.organization,pk=stocktake_id,status=Stocktake.Status.OPEN)
+    from .stocktake_csv import stocktake_worksheet_csv
+    response=HttpResponse(stocktake_worksheet_csv(organization=request.membership.organization,stocktake=stocktake),content_type="text/csv; charset=utf-8")
+    response["Content-Disposition"]=f'attachment; filename="stocktake-{stocktake.pk}-worksheet.csv"'
+    response["Cache-Control"]="private, no-store"
+    response["X-Content-Type-Options"]="nosniff"
+    return response

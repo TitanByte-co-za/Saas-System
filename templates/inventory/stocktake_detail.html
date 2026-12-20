@@ -28,6 +28,16 @@
 </section>
 {% endif %}
 
+{% if stocktake.status == 'open' and can_count and not stale %}
+<section class="panel">
+  <h2>Use a CSV count worksheet</h2>
+  <p class="muted">Download this stocktake's worksheet, fill in the physical count column offline, then upload it here (up to 500 counts per upload). Blank counts are left unchanged. Invalid or duplicate rows prevent the whole upload from saving. If a count changed after you downloaded the sheet, download a fresh copy before importing.</p>
+  <div class="actions"><a class="button secondary" href="{% url 'stocktake_worksheet_export' stocktake.pk %}">Download worksheet</a>
+    <form method="post" enctype="multipart/form-data">{% csrf_token %}<input type="hidden" name="action" value="import_worksheet"><label for="stocktake-worksheet">Completed CSV worksheet</label><input id="stocktake-worksheet" name="worksheet" type="file" accept=".csv,text/csv" required><button class="button" type="submit">Import counts</button></form>
+  </div>
+</section>
+{% endif %}
+
 <section class="panel">
   <form method="post">
     {% csrf_token %}

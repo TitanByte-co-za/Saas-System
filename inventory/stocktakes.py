@@ -123,7 +123,10 @@ def post_stocktake(*, organization, actor, stocktake_id):
             raise StockError("Stocktake is unavailable in this organization.")
         if stocktake.status != Stocktake.Status.OPEN:
             raise StockError("Only open stocktakes can be posted.")
-        lines = list(stocktake.lines.select_for_update().select_related("product").order_by("product_id"))
+        # Lock only count-line rows. Locking the joined Product rows before
+        # balances inverts the normal ledger order (balance, then movement FK
+        # checks on Product) and can deadlock a simultaneous stock write.
+        lines = list(stocktake.lines.select_for_update(of=("self",)).select_related("product").order_by("product_id"))
         if not lines or any(line.counted_quantity is None for line in lines):
             raise StockError("Count every listed product before posting this stocktake.")
         if any(line.product.organization_id != organization.id or line.product.is_archived for line in lines) or stocktake.location.organization_id != organization.id:

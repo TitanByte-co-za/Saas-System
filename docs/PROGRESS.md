@@ -38,6 +38,7 @@ Repository started with a README only. Product docs were inspected and are prese
 - Added a guided stale-stocktake restart. The detail page identifies changed balances/ledger activity for staff and managers, explains why posting is blocked, and lets stock operators cancel the stale attempt while atomically opening a fresh count at the same location. The old attempt remains in history. Per-product movement watermarks and locked balance snapshots avoid relying on timestamp precision and keep each new count boundary consistent with in-flight stock writes; the migration backfills watermarks for prior stocktakes.
 - Added exact primary/alternate stock code scanning to stock transactions. A keyboard-wedge barcode scanner or supported browser-native camera scanner can populate the code field; the tenant-scoped lookup resolves to an active product before the normal stock ledger service is called. QR/label generation and offline capture remain absent.
 - Added keyboard-wedge and supported browser-native camera lookup to stocktakes. Scanning a primary or alternate code jumps to that tenant-scoped product's physical count field; the staff member enters and saves the quantity through the existing partial bulk-count workflow. Camera support varies by browser and secure-context policy; keyboard scanner/manual lookup remains available.
+- Added stocktake CSV worksheet download/upload for offline count entry. Worksheets carry a stocktake ID, expected quantities and count-at-download baselines; uploads accept up to 500 counted rows, resolve tenant-scoped primary/alternate codes only against that stocktake, reject duplicates/bad rows/stale snapshots or newer saved counts before saving any counts, and reuse the existing stocktake posting/ledger safeguards. A PostgreSQL race test exposed a lock inversion with ordinary receipts; line locks now exclude joined product rows in CSV import and stocktake posting.
 - Added a tenant-scoped operations report with 7/30/90-day windows: current on-hand/available stock by location, movement totals, quote counts, current sales order values/status, approved inbound quantities and replenishment flags. Order amounts are not accounting revenue; the system still has no currency, tax, cost, invoicing or payments model.
 - Added downloadable operations-report CSV for the selected 7/30/90-day period, including stock by location, movements, order/quote status and approved inbound quantities. Tenant scoping and spreadsheet-formula neutralization are covered; order values are clearly labeled as lacking configured currency and not revenue.
 - Added order-level bulk dispatch and purchase receipt forms. Staff can enter multiple quantities in one pass; each line is capped by its open reservation/purchase quantity, while the existing multi-line idempotent service applies the accepted set atomically. Single-line routes remain available.
@@ -75,13 +76,15 @@ Repository started with a README only. Product docs were inspected and are prese
 
 ## Exact next actions
 
-1. Validate camera scanning on supported mobile browsers; add QR/label generation or scheduled alert delivery only after proving customer value and a maintainable low-cost implementation. Offline count capture remains absent.
+1. Validate camera scanning on supported mobile browsers; add QR/label generation or scheduled alert delivery only after proving customer value and a maintainable low-cost implementation. Offline count capture is available through bounded CSV worksheets; a native offline-first interface remains absent.
 2. Add verified email, account recovery, and safe supplier/customer communication only after provider configuration and privacy review.
 3. Add complete price/cost snapshots and commercial document numbering when currency and tax policies are decided; deepen reports to distinguish fulfilled sales demand from other stock issues.
 4. Expand database-enforced tenant consistency where supported, and race assisted approval against stock receipts/reservations under PostgreSQL.
 5. Complete accessibility/usability, backup/restore, monitoring, load and deployment readiness work after hosting is selected; keep production and live billing disabled until explicitly authorized.
 
 ## Validation log
+
+- Current stocktake worksheet checkpoint: SQLite full suite passed 136 tests with ten PostgreSQL-only skips; PostgreSQL 17 full suite passed 136 tests, including concurrent worksheet-import/receipt safety and all stocktake locking checks. The race test first reproduced a deadlock; lock scope was corrected and the focused PostgreSQL test plus full PostgreSQL suite passed after the fix.
 
 - `python3 -m venv .venv && .venv/bin/python -m pip install -r requirements.txt` — passed at initial setup.
 - `DJANGO_DEBUG=1 .venv/bin/python manage.py test --verbosity 1` using SQLite — passed 129 tests; nine PostgreSQL-specific locking/concurrency tests were skipped as intended.
