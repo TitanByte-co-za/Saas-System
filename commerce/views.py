@@ -23,6 +23,19 @@ def party_list(request,kind):
     parties=Party.objects.filter(organization=request.membership.organization,kind=kind).order_by("is_archived","name")
     return render(request,"commerce/party_list.html",{"parties":parties,"kind":kind,"title":"Customers" if kind==Party.Kind.CUSTOMER else "Suppliers","create_url":create_name})
 
+@membership_required()
+def party_export(request,kind):
+    from django.utils.text import slugify
+    from .reporting import party_directory_csv
+    if kind not in Party.Kind.values:
+        from django.http import Http404
+        raise Http404
+    response=HttpResponse(party_directory_csv(request.membership.organization,kind),content_type="text/csv; charset=utf-8")
+    response["Content-Disposition"]=f'attachment; filename="{slugify(request.membership.organization.name) or "workspace"}-{kind}s.csv"'
+    response["X-Content-Type-Options"]="nosniff"
+    response["Cache-Control"]="private, no-store"
+    return response
+
 @membership_required(WRITE_ROLES)
 @require_http_methods(["GET","POST"])
 def party_create(request,kind):

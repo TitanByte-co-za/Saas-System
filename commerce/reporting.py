@@ -7,7 +7,7 @@ from django.db.models import Count, Sum, F, DecimalField, ExpressionWrapper, Val
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 
-from .models import GoodsReceipt, PurchaseOrder, Quote, SalesOrder
+from .models import GoodsReceipt, Party, PurchaseOrder, Quote, SalesOrder
 from inventory.models import StockMovement
 from inventory.services import reorder_recommendations, stock_availability_queryset
 from catalog.models import StockLocation
@@ -101,4 +101,23 @@ def operational_report_csv(organization, days=30):
         row("Location stock", item["location"].name, "available", item["available"])
     for item in report["movement_summary"]:
         row("Stock movement", item["kind_display"], "entries", item["entries"], "net_quantity", item["net_quantity"])
+    return output.getvalue()
+
+
+def party_directory_csv(organization, kind):
+    """Export one tenant's complete supplier or customer directory."""
+    if kind not in (Party.Kind.CUSTOMER, Party.Kind.SUPPLIER):
+        raise ValueError("Unsupported party directory.")
+    output=io.StringIO(newline="")
+    writer=csv.writer(output)
+    writer.writerow(("name","email","phone","status"))
+    for party in Party.objects.filter(organization=organization,kind=kind).order_by("name","pk"):
+        values=(party.name,party.email,party.phone,"archived" if party.is_archived else "active")
+        safe=[]
+        for value in values:
+            text=str(value or "")
+            if text.lstrip().startswith(("=","+","-","@","\t","\r")):
+                text="'"+text
+            safe.append(text)
+        writer.writerow(safe)
     return output.getvalue()

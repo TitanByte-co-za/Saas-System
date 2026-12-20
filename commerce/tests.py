@@ -1,5 +1,7 @@
 import uuid
 from decimal import Decimal
+import csv
+import io
 from django.contrib.auth.models import User
 from django.core import signing
 from django.core.exceptions import ValidationError
@@ -17,7 +19,7 @@ from .models import Party, ProductSupplierPreference, PurchaseOrder, PurchaseOrd
 from .services import (CommerceError, approve_purchase_order, cancel_order, create_order,
                        dispatch_order, receive_purchase_order, create_quote, accept_quote, convert_quote_to_order,
                        create_sales_return, approve_sales_return, reject_sales_return, create_purchase_order)
-from .reporting import operational_report
+from .reporting import operational_report, party_directory_csv
 
 class CommerceWorkflowTests(TestCase):
     def setUp(self):
@@ -279,6 +281,25 @@ class CommerceWorkflowTests(TestCase):
         with self.assertRaises(IntegrityError):
             with transaction.atomic():
                 Party.objects.create(organization=self.org,kind=Party.Kind.SUPPLIER,name="parts co")
+
+    def test_party_directory_export_is_tenant_scoped_includes_archived_and_neutralizes_formulas(self):
+        archived=Party.objects.create(organization=self.org,kind=Party.Kind.SUPPLIER,name="=WEBSERVICE(1)",email="+vendor@example.test",phone="@contact")
+        archived.is_archived=True; archived.save(update_fields=("is_archived",))
+        Party.objects.create(organization=self.org,kind=Party.Kind.CUSTOMER,name="Do not include")
+        foreign=Organization.objects.create(name="Outside")
+        Party.objects.create(organization=foreign,kind=Party.Kind.SUPPLIER,name="Private supplier")
+        rows=list(csv.reader(io.StringIO(party_directory_csv(self.org,Party.Kind.SUPPLIER))))
+        self.assertEqual(rows[0],["name","email","phone","status"])
+        self.assertIn(["'=WEBSERVICE(1)","'+vendor@example.test","'@contact","archived"],rows[1:])
+        self.client.force_login(self.user)
+        response=self.client.get(reverse("supplier_export"))
+        self.assertEqual(response.status_code,200)
+        self.assertEqual(response["Content-Type"],"text/csv; charset=utf-8")
+        self.assertIn("attachment",response["Content-Disposition"])
+        self.assertEqual(response["X-Content-Type-Options"],"nosniff")
+        self.assertNotContains(response,"Private supplier")
+        self.assertNotContains(response,"Do not include")
+        self.assertContains(self.client.get(reverse("customer_export")),"Do not include")
 
     def test_reorder_suggestion_prefills_a_reviewable_draft_purchase_order(self):
         from inventory.models import ReorderRule
