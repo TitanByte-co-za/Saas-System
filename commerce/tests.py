@@ -566,6 +566,9 @@ class CommerceWorkflowTests(TestCase):
         from .services import create_purchase_order
         po=create_purchase_order(organization=self.org,actor=self.user,supplier=self.supplier,location=self.location,lines=[(self.product.pk,"4")])
         approve_purchase_order(organization=self.org,actor=self.user,order=po)
+        boxed=create_product(organization=self.org,actor=self.user,category=self.product.category,name="Boxed item",existing_code="BOX-REPORT",unit="box")
+        boxed_po=create_purchase_order(organization=self.org,actor=self.user,supplier=self.supplier,location=self.location,lines=[(boxed.pk,"2")])
+        approve_purchase_order(organization=self.org,actor=self.user,order=boxed_po)
         foreign=Organization.objects.create(name="Other report tenant")
         other_user=User.objects.create_user(username="report-other",password="test-pass-12345")
         Membership.objects.create(user=other_user,organization=foreign,role=Membership.Role.OWNER)
@@ -585,13 +588,18 @@ class CommerceWorkflowTests(TestCase):
         self.assertEqual(report["locations"][0]["on_hand"],Decimal("10.000"))
         self.assertEqual(report["movement_summary"][0]["net_quantity"],Decimal("10.000"))
         self.assertEqual(report["movement_summary"][0]["kind_display"],"Receive")
-        self.assertEqual(report["approved_po_count"],1)
-        self.assertEqual(report["approved_inbound_quantity"],Decimal("4.000"))
+        self.assertEqual(report["approved_po_count"],2)
+        self.assertEqual(report["approved_inbound_line_count"],2)
+        self.assertEqual(report["approved_inbound_by_unit"],[
+            {"product__unit":"box","line_count":1,"remaining_quantity":Decimal("2.000")},
+            {"product__unit":"each","line_count":1,"remaining_quantity":Decimal("4.000")},
+        ])
         self.client.force_login(self.user)
         response=self.client.get(reverse("operations_report"),{"days":"7"})
         self.assertEqual(response.status_code,200)
         self.assertEqual(response.context["days"],7)
         self.assertEqual(response.context["order_count"],1)
+        self.assertContains(response,"Remaining quantities are grouped by each product's configured unit")
         self.assertEqual(self.client.get(reverse("operations_report"),{"days":"999"}).context["days"],30)
         self.assertEqual(self.client.get(reverse("operations_report"),{"days":"abc"}).context["days"],30)
 

@@ -69,9 +69,11 @@ def operational_report(organization, days=30):
     for row in quote_status:
         row["status_display"] = quote_labels.get(row["status"], row["status"])
     approved_pos = PurchaseOrder.objects.filter(organization=organization, status=PurchaseOrder.Status.APPROVED)
-    inbound_quantity = approved_pos.values("lines__order_id").aggregate(
-        remaining=Sum("lines__quantity") - Sum("lines__quantity_received"),
-    )["remaining"] or Decimal("0.000")
+    approved_inbound_by_unit=list(PurchaseOrderLine.objects.filter(order__organization=organization,
+        order__status=PurchaseOrder.Status.APPROVED,product__organization=organization).annotate(
+            remaining=F("quantity")-F("quantity_received")).filter(remaining__gt=0).values("product__unit").annotate(
+                line_count=Count("pk"),remaining_quantity=Sum("remaining")).order_by("product__unit"))
+    approved_inbound_line_count=sum(item["line_count"] for item in approved_inbound_by_unit)
     return {
         "days": days,
         "since": since,
@@ -86,7 +88,8 @@ def operational_report(organization, days=30):
         "quote_status": quote_status,
         "reorder_count": len(reorder_recommendations(organization)),
         "approved_po_count": approved_pos.count(),
-        "approved_inbound_quantity": inbound_quantity,
+        "approved_inbound_by_unit": approved_inbound_by_unit,
+        "approved_inbound_line_count": approved_inbound_line_count,
         "receipt_count": GoodsReceipt.objects.filter(organization=organization, created_at__gte=since).count(),
         "no_issue_stock_products": list(no_issue_stock[:100]),
         "no_issue_stock_count": no_issue_stock_count,
@@ -119,7 +122,9 @@ def operational_report_csv(organization, days=30):
     row("Sales fulfillment", "dispatched quantity (product units may differ)", report["durable_dispatched_quantity"])
     row("Stock issues without durable dispatch details", "quantity (may include manual issues or older dispatches)", report["issue_quantity_without_durable_dispatch"])
     row("Purchasing", "approved_purchase_orders", report["approved_po_count"])
-    row("Purchasing", "approved_inbound_quantity", report["approved_inbound_quantity"])
+    row("Purchasing", "approved_inbound_line_count", report["approved_inbound_line_count"])
+    for item in report["approved_inbound_by_unit"]:
+        row("Approved inbound by product unit",item["product__unit"],"open_lines",item["line_count"],"remaining_quantity",item["remaining_quantity"])
     for status, value in sorted(report["order_totals"].items()):
         row("Sales order value (currency not configured)", status, value)
     for item in report["quote_status"]:
