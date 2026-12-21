@@ -12,7 +12,8 @@ from django.test import Client, TestCase, TransactionTestCase, skipUnlessDBFeatu
 from django.urls import reverse
 from django.db import connections, IntegrityError, transaction
 from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier
+from threading import Barrier, Event
+from time import monotonic, sleep
 from accounts.models import Membership, Organization
 from catalog.models import Category, Product, ProductCode, StockLocation
 from catalog.services import create_product
@@ -1578,3 +1579,75 @@ class CommerceConcurrencyTests(TransactionTestCase):
             outcomes=list(pool.map(approve,(po1.pk,po2.pk)))
         self.assertEqual(outcomes.count(True),1)
         self.assertEqual(PurchaseOrder.objects.filter(organization=self.org,status=PurchaseOrder.Status.APPROVED).count(),1)
+
+    def test_assisted_purchase_approval_waits_for_stock_change_then_rejects_stale_suggestion(self):
+        from inventory.models import ReorderRule
+        from inventory.services import reorder_recommendations
+        rule=ReorderRule.objects.create(organization=self.org,product=self.product,location=self.location,reorder_point=6,target_level=10)
+        recommendation=reorder_recommendations(self.org)[0]
+        token=signing.dumps({
+            "organization":self.org.pk,"rule":rule.pk,"product":self.product.pk,"location":self.location.pk,
+            "quantity":format(recommendation["suggested_quantity"],"f"),"position":format(recommendation["inventory_position"],"f"),
+        },salt="stocksystem.reorder-suggestion",compress=True)
+        supplier=Party.objects.create(organization=self.org,kind=Party.Kind.SUPPLIER,name="Stock race vendor")
+        order=create_purchase_order(organization=self.org,actor=self.user,supplier=supplier,location=self.location,
+            lines=[(self.product.pk,recommendation["suggested_quantity"])],suggestion_token=token)
+        stock_written=Event()
+        allow_stock_commit=Event()
+        approval_started=Event()
+        approval_connection_ready=Event()
+        approval_backend_pid=[]
+        approval_setup_error=[]
+
+        def receive_and_hold_commit():
+            try:
+                with transaction.atomic():
+                    apply_stock_transaction(organization=self.org,actor=self.user,product_id=self.product.pk,
+                        kind="receive",changes=[(self.location,Decimal("1"))],reason="Concurrent supplier delivery",idempotency_key=uuid.uuid4())
+                    stock_written.set()
+                    if not allow_stock_commit.wait(timeout=10):
+                        raise TimeoutError("stock transaction was not released")
+            finally:
+                connections.close_all()
+
+        def approve():
+            approval_started.set()
+            try:
+                connection=connections["default"]
+                connection.ensure_connection()
+                approval_backend_pid.append(connection.connection.info.backend_pid)
+                approval_connection_ready.set()
+                approve_purchase_order(organization=self.org,actor=self.user,order=PurchaseOrder.objects.get(pk=order.pk))
+                return True
+            except CommerceError:
+                return False
+            except Exception as error:
+                approval_setup_error.append(repr(error))
+                approval_connection_ready.set()
+                raise
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            stock_future=pool.submit(receive_and_hold_commit)
+            self.assertTrue(stock_written.wait(timeout=10))
+            approval_future=pool.submit(approve)
+            self.assertTrue(approval_started.wait(timeout=10))
+            self.assertTrue(approval_connection_ready.wait(timeout=10),str(approval_setup_error))
+            self.assertTrue(approval_backend_pid,str(approval_setup_error))
+            wait_deadline=monotonic()+10
+            while monotonic()<wait_deadline:
+                with connections["default"].cursor() as cursor:
+                    cursor.execute("SELECT wait_event_type FROM pg_stat_activity WHERE pid=%s",[approval_backend_pid[0]])
+                    row=cursor.fetchone()
+                if row and row[0]=="Lock":
+                    break
+                sleep(0.01)
+            self.assertTrue(row and row[0]=="Lock","purchase approval did not contend on the uncommitted stock balance")
+            allow_stock_commit.set()
+            stock_future.result(timeout=10)
+            self.assertFalse(approval_future.result(timeout=10))
+        order.refresh_from_db()
+        self.assertEqual(order.status,PurchaseOrder.Status.DRAFT)
+        self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,Decimal("6.000"))
+        self.assertEqual(PurchaseOrder.objects.filter(organization=self.org,status=PurchaseOrder.Status.APPROVED).count(),0)
