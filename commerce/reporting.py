@@ -29,25 +29,29 @@ def operational_report(organization, days=30):
             location_totals[row["location_id"]]["available"] = row["available"] or Decimal("0.000")
 
     movement_summary = list(StockMovement.objects.filter(
-        organization=organization, created_at__gte=since,
-    ).values("kind").annotate(
+        organization=organization, product__organization=organization, created_at__gte=since,
+    ).values("kind","product__unit").annotate(
         entries=Count("pk"), net_quantity=Sum("quantity_delta"),
-    ).order_by("kind"))
+    ).order_by("kind","product__unit"))
     movement_labels = dict(StockMovement.Kind.choices)
     for row in movement_summary:
         row["kind_display"] = movement_labels.get(row["kind"], row["kind"])
 
     durable_dispatch_lines=DispatchLine.objects.filter(dispatch_request__organization=organization,
-        dispatch_request__created_at__gte=since,sales_order_line__order__organization=organization)
+        dispatch_request__created_at__gte=since,sales_order_line__order__organization=organization,
+        sales_order_line__product__organization=organization)
     dispatch_summary=durable_dispatch_lines.aggregate(
         dispatch_count=Count("dispatch_request_id",distinct=True),
-        line_count=Count("pk"),quantity=Sum("quantity"),
+        line_count=Count("pk"),
     )
+    durable_dispatch_by_unit=list(durable_dispatch_lines.values("sales_order_line__product__unit").annotate(
+        line_count=Count("pk"),quantity=Sum("quantity")).order_by("sales_order_line__product__unit"))
     linked_issue_transactions=durable_dispatch_lines.values("stock_transaction_id")
-    other_issue_quantity=StockMovement.objects.filter(organization=organization,kind=StockMovement.Kind.ISSUE,
-        created_at__gte=since).exclude(transaction_id__in=linked_issue_transactions).aggregate(
-            quantity=Sum(ExpressionWrapper(-F("quantity_delta"),output_field=DecimalField(max_digits=18,decimal_places=3)))
-        )["quantity"] or Decimal("0.000")
+    other_issue_by_unit=list(StockMovement.objects.filter(organization=organization,product__organization=organization,
+        kind=StockMovement.Kind.ISSUE,
+        created_at__gte=since).exclude(transaction_id__in=linked_issue_transactions).values("product__unit").annotate(
+            movement_count=Count("pk"),quantity=Sum(ExpressionWrapper(-F("quantity_delta"),
+                output_field=DecimalField(max_digits=18,decimal_places=3)))).order_by("product__unit"))
 
     order_totals = {"open": Decimal("0.00"), "complete": Decimal("0.00"), "cancelled": Decimal("0.00")}
     amount = ExpressionWrapper(F("lines__quantity") * F("lines__unit_price"), output_field=DecimalField(max_digits=37, decimal_places=5))
@@ -81,8 +85,8 @@ def operational_report(organization, days=30):
         "movement_summary": movement_summary,
         "durable_dispatch_count": dispatch_summary["dispatch_count"],
         "durable_dispatch_line_count": dispatch_summary["line_count"],
-        "durable_dispatched_quantity": dispatch_summary["quantity"] or Decimal("0.000"),
-        "issue_quantity_without_durable_dispatch": other_issue_quantity,
+        "durable_dispatch_by_unit": durable_dispatch_by_unit,
+        "unlinked_issue_by_unit": other_issue_by_unit,
         "order_count": order_count,
         "order_totals": order_totals,
         "quote_status": quote_status,
@@ -113,14 +117,22 @@ def operational_report_csv(organization, days=30):
 
     row("TitanByte StockSystem operations report", f"Last {report['days']} days")
     row("Note", "Order amounts have no configured currency and are not invoiced revenue.")
+    row("Note", "Quantity groups use each product's current configured unit; historical unit changes are not snapshotted.")
     row("Section", "Metric", "Value")
     row("Activity", "orders_created", report["order_count"])
     row("Activity", "stock_receipts", report["receipt_count"])
     row("Activity", "replenishment_suggestions", report["reorder_count"])
     row("Sales fulfillment", "dispatches with saved item details", report["durable_dispatch_count"])
     row("Sales fulfillment", "saved dispatched item lines", report["durable_dispatch_line_count"])
-    row("Sales fulfillment", "dispatched quantity (product units may differ)", report["durable_dispatched_quantity"])
-    row("Stock issues without durable dispatch details", "quantity (may include manual issues or older dispatches)", report["issue_quantity_without_durable_dispatch"])
+    for item in report["durable_dispatch_by_unit"]:
+        row("Sales fulfillment", "dispatched quantity", item["sales_order_line__product__unit"],
+            "saved_lines", item["line_count"], "quantity", item["quantity"])
+    for item in report["unlinked_issue_by_unit"]:
+        row("Stock issues without durable dispatch details", item["product__unit"],
+            "movements", item["movement_count"], "quantity", item["quantity"])
+    for item in report["movement_summary"]:
+        row("Stock movement", item["kind_display"], item["product__unit"],
+            "entries", item["entries"], "net_quantity", item["net_quantity"])
     row("Purchasing", "approved_purchase_orders", report["approved_po_count"])
     row("Purchasing", "approved_inbound_line_count", report["approved_inbound_line_count"])
     for item in report["approved_inbound_by_unit"]:
@@ -132,8 +144,6 @@ def operational_report_csv(organization, days=30):
     for item in report["locations"]:
         row("Location stock", item["location"].name, "on_hand", item["on_hand"])
         row("Location stock", item["location"].name, "available", item["available"])
-    for item in report["movement_summary"]:
-        row("Stock movement", item["kind_display"], "entries", item["entries"], "net_quantity", item["net_quantity"])
     row("Stock attention", "Products with positive on-hand and no recorded issue in selected period", report["no_issue_stock_count"])
     for product in no_issue_stock_products(organization,report["since"]).iterator(chunk_size=300):
         row("No recorded issue",product.primary_code,product.name,product.on_hand_total,

@@ -589,6 +589,7 @@ class CommerceWorkflowTests(TestCase):
         self.assertEqual(report["locations"][0]["on_hand"],Decimal("10.000"))
         self.assertEqual(report["movement_summary"][0]["net_quantity"],Decimal("10.000"))
         self.assertEqual(report["movement_summary"][0]["kind_display"],"Receive")
+        self.assertEqual(report["movement_summary"][0]["product__unit"],"each")
         self.assertEqual(report["approved_po_count"],2)
         self.assertEqual(report["approved_inbound_line_count"],2)
         self.assertEqual(report["approved_inbound_by_unit"],[
@@ -631,20 +632,43 @@ class CommerceWorkflowTests(TestCase):
         order=self.order(3)
         line=order.lines.get()
         dispatch_order(organization=self.org,actor=self.user,order=order,idempotency_key=uuid.uuid4(),quantities={line.pk:"1.5"})
+        box_product=create_product(organization=self.org,actor=self.user,category=self.product.category,name="Filter case",unit="box")
+        apply_stock_transaction(organization=self.org,actor=self.user,product_id=box_product.pk,kind="receive",
+            changes=[(self.location,Decimal("2"))],reason="Opening boxes",idempotency_key=uuid.uuid4())
+        box_order=create_order(organization=self.org,actor=self.user,customer=self.customer,location=self.location,
+            lines=[(box_product.pk,"1","8.00")])
+        box_line=box_order.lines.get()
+        dispatch_order(organization=self.org,actor=self.user,order=box_order,idempotency_key=uuid.uuid4(),quantities={box_line.pk:"0.5"})
         apply_stock_transaction(organization=self.org,actor=self.user,product_id=self.product.pk,kind="issue",
             changes=[(self.location,Decimal("-2"))],reason="Manual stock issue",idempotency_key=uuid.uuid4())
+        apply_stock_transaction(organization=self.org,actor=self.user,product_id=box_product.pk,kind="issue",
+            changes=[(self.location,Decimal("-1"))],reason="Manual box issue",idempotency_key=uuid.uuid4())
         report=operational_report(self.org,7)
-        self.assertEqual(report["durable_dispatch_count"],1)
-        self.assertEqual(report["durable_dispatch_line_count"],1)
-        self.assertEqual(report["durable_dispatched_quantity"],Decimal("1.500"))
-        self.assertEqual(report["issue_quantity_without_durable_dispatch"],Decimal("2.000"))
+        self.assertEqual(report["durable_dispatch_count"],2)
+        self.assertEqual(report["durable_dispatch_line_count"],2)
+        self.assertEqual(report["durable_dispatch_by_unit"],[
+            {"sales_order_line__product__unit":"box","line_count":1,"quantity":Decimal("0.500")},
+            {"sales_order_line__product__unit":"each","line_count":1,"quantity":Decimal("1.500")},
+        ])
+        self.assertEqual(report["unlinked_issue_by_unit"],[
+            {"product__unit":"box","movement_count":1,"quantity":Decimal("1.000")},
+            {"product__unit":"each","movement_count":1,"quantity":Decimal("2.000")},
+        ])
+        net_movement_by_unit={(row["kind"],row["product__unit"]):row["net_quantity"] for row in report["movement_summary"]}
+        self.assertEqual(net_movement_by_unit[(StockMovement.Kind.RECEIVE,"box")],Decimal("2.000"))
+        self.assertEqual(net_movement_by_unit[(StockMovement.Kind.RECEIVE,"each")],Decimal("10.000"))
         self.client.force_login(self.user)
         response=self.client.get(reverse("operations_report"),{"days":"7"})
-        self.assertContains(response,"Dispatches with saved item details")
-        self.assertContains(response,"Issue quantity without durable dispatch details")
+        self.assertContains(response,"Saved dispatched quantities")
+        self.assertContains(response,"Stock issues without saved dispatch details")
+        self.assertContains(response,"Product unit")
+        self.assertContains(response,"Older dispatches")
+        self.assertContains(response,"Historical records do not snapshot unit changes")
         exported=self.client.get(reverse("operations_report_export"),{"days":"7"}).content.decode("utf-8")
-        self.assertIn("dispatched quantity (product units may differ)",exported)
-        self.assertIn("older dispatches",exported)
+        self.assertIn("dispatched quantity,box,saved_lines,1,quantity,0.5",exported)
+        self.assertIn("dispatched quantity,each,saved_lines,1,quantity,1.5",exported)
+        self.assertIn("Stock issues without durable dispatch details,box,movements,1,quantity,1",exported)
+        self.assertIn("historical unit changes are not snapshotted",exported)
 
     def test_operations_report_csv_is_tenant_scoped_and_formula_safe(self):
         StockLocation.objects.create(organization=self.org,name='=HYPERLINK("https://bad")',code="FORMULA")
