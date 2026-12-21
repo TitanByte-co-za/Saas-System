@@ -1046,6 +1046,24 @@ class CommerceWorkflowTests(TestCase):
             with self.assertRaises(ValidationError):
                 ProductSupplierPreference(product=self.product,supplier=party).full_clean()
 
+    def test_preferred_supplier_model_save_rejects_invalid_create_and_update(self):
+        foreign=Organization.objects.create(name="Other preferred supplier tenant")
+        invalid_suppliers=[
+            Party.objects.create(organization=foreign,kind=Party.Kind.SUPPLIER,name="Foreign preferred vendor"),
+            Party.objects.create(organization=self.org,kind=Party.Kind.CUSTOMER,name="Customer instead of supplier"),
+            Party.objects.create(organization=self.org,kind=Party.Kind.SUPPLIER,name="Archived preferred vendor",is_archived=True),
+        ]
+        for supplier in invalid_suppliers:
+            with self.subTest(supplier=supplier.name),self.assertRaises(ValidationError):
+                ProductSupplierPreference(product=self.product,supplier=supplier).save()
+        preference=ProductSupplierPreference.objects.create(product=self.product,supplier=self.supplier)
+        for supplier in invalid_suppliers:
+            with self.subTest(update_supplier=supplier.name),self.assertRaises(ValidationError):
+                preference.supplier=supplier
+                preference.save()
+        preference.refresh_from_db()
+        self.assertEqual(preference.supplier_id,self.supplier.pk)
+
     def test_assisted_purchase_creation_rejects_stale_signed_suggestion(self):
         from inventory.models import ReorderRule
         self.client.force_login(self.user)

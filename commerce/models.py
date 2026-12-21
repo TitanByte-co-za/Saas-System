@@ -31,6 +31,11 @@ class ProductSupplierPreference(models.Model):
             supplier=Party.objects.filter(pk=self.supplier_id).values("organization_id","kind","is_archived").first()
             if not supplier or supplier["organization_id"]!=product_org or supplier["kind"]!=Party.Kind.SUPPLIER or supplier["is_archived"]:
                 raise ValidationError("Choose an active supplier in the product's organization.")
+    def save(self,*args,**kwargs):
+        # Model save is a common write path; enforce the cross-tenant and
+        # active-supplier invariant even when a caller omits full_clean().
+        self.full_clean()
+        return super().save(*args,**kwargs)
 
 class SupplierProductCode(models.Model):
     """A supplier's exact item number for a tenant catalogue product."""
