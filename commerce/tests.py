@@ -618,6 +618,25 @@ class CommerceWorkflowTests(TestCase):
         self.assertIn("No recorded issue,",csv_response.content.decode("utf-8"))
         self.assertIn(self.product.primary_code,csv_response.content.decode("utf-8"))
 
+    def test_operations_report_separates_saved_sales_dispatch_from_other_stock_issues(self):
+        order=self.order(3)
+        line=order.lines.get()
+        dispatch_order(organization=self.org,actor=self.user,order=order,idempotency_key=uuid.uuid4(),quantities={line.pk:"1.5"})
+        apply_stock_transaction(organization=self.org,actor=self.user,product_id=self.product.pk,kind="issue",
+            changes=[(self.location,Decimal("-2"))],reason="Manual stock issue",idempotency_key=uuid.uuid4())
+        report=operational_report(self.org,7)
+        self.assertEqual(report["durable_dispatch_count"],1)
+        self.assertEqual(report["durable_dispatch_line_count"],1)
+        self.assertEqual(report["durable_dispatched_quantity"],Decimal("1.500"))
+        self.assertEqual(report["issue_quantity_without_durable_dispatch"],Decimal("2.000"))
+        self.client.force_login(self.user)
+        response=self.client.get(reverse("operations_report"),{"days":"7"})
+        self.assertContains(response,"Dispatches with saved item details")
+        self.assertContains(response,"Issue quantity without durable dispatch details")
+        exported=self.client.get(reverse("operations_report_export"),{"days":"7"}).content.decode("utf-8")
+        self.assertIn("dispatched quantity (product units may differ)",exported)
+        self.assertIn("older dispatches",exported)
+
     def test_operations_report_csv_is_tenant_scoped_and_formula_safe(self):
         StockLocation.objects.create(organization=self.org,name='=HYPERLINK("https://bad")',code="FORMULA")
         apply_stock_transaction(organization=self.org,actor=self.user,product_id=self.product.pk,kind="issue",changes=[(self.location,Decimal("-2"))],reason="Sale",idempotency_key=uuid.uuid4())

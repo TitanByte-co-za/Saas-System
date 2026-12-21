@@ -37,6 +37,18 @@ def operational_report(organization, days=30):
     for row in movement_summary:
         row["kind_display"] = movement_labels.get(row["kind"], row["kind"])
 
+    durable_dispatch_lines=DispatchLine.objects.filter(dispatch_request__organization=organization,
+        dispatch_request__created_at__gte=since,sales_order_line__order__organization=organization)
+    dispatch_summary=durable_dispatch_lines.aggregate(
+        dispatch_count=Count("dispatch_request_id",distinct=True),
+        line_count=Count("pk"),quantity=Sum("quantity"),
+    )
+    linked_issue_transactions=durable_dispatch_lines.values("stock_transaction_id")
+    other_issue_quantity=StockMovement.objects.filter(organization=organization,kind=StockMovement.Kind.ISSUE,
+        created_at__gte=since).exclude(transaction_id__in=linked_issue_transactions).aggregate(
+            quantity=Sum(ExpressionWrapper(-F("quantity_delta"),output_field=DecimalField(max_digits=18,decimal_places=3)))
+        )["quantity"] or Decimal("0.000")
+
     order_totals = {"open": Decimal("0.00"), "complete": Decimal("0.00"), "cancelled": Decimal("0.00")}
     amount = ExpressionWrapper(F("lines__quantity") * F("lines__unit_price"), output_field=DecimalField(max_digits=37, decimal_places=5))
     order_statuses = SalesOrder.objects.filter(organization=organization, created_at__gte=since).values("status").annotate(
@@ -65,6 +77,10 @@ def operational_report(organization, days=30):
         "since": since,
         "locations": list(location_totals.values()),
         "movement_summary": movement_summary,
+        "durable_dispatch_count": dispatch_summary["dispatch_count"],
+        "durable_dispatch_line_count": dispatch_summary["line_count"],
+        "durable_dispatched_quantity": dispatch_summary["quantity"] or Decimal("0.000"),
+        "issue_quantity_without_durable_dispatch": other_issue_quantity,
         "order_count": order_count,
         "order_totals": order_totals,
         "quote_status": quote_status,
@@ -98,6 +114,10 @@ def operational_report_csv(organization, days=30):
     row("Activity", "orders_created", report["order_count"])
     row("Activity", "stock_receipts", report["receipt_count"])
     row("Activity", "replenishment_suggestions", report["reorder_count"])
+    row("Sales fulfillment", "dispatches with saved item details", report["durable_dispatch_count"])
+    row("Sales fulfillment", "saved dispatched item lines", report["durable_dispatch_line_count"])
+    row("Sales fulfillment", "dispatched quantity (product units may differ)", report["durable_dispatched_quantity"])
+    row("Stock issues without durable dispatch details", "quantity (may include manual issues or older dispatches)", report["issue_quantity_without_durable_dispatch"])
     row("Purchasing", "approved_purchase_orders", report["approved_po_count"])
     row("Purchasing", "approved_inbound_quantity", report["approved_inbound_quantity"])
     for status, value in sorted(report["order_totals"].items()):
