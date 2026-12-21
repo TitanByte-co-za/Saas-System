@@ -4,7 +4,7 @@ from django.contrib import messages
 from django.core.paginator import Paginator
 from django.db import IntegrityError
 from django.http import Http404, HttpResponse, StreamingHttpResponse
-from django.db.models import Q, Count
+from django.db.models import Q, Count, Prefetch
 from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_GET, require_http_methods, require_POST
@@ -210,8 +210,31 @@ def party_restore(request,kind,party_id):
 
 @membership_required()
 def order_list(request):
-    qs=SalesOrder.objects.filter(organization=request.membership.organization).select_related("customer","location").order_by("-created_at")
+    organization=request.membership.organization
+    qs=SalesOrder.objects.filter(organization=organization).select_related("customer","location").prefetch_related(
+        Prefetch("lines",queryset=SalesOrderLine.objects.filter(product__organization=organization).select_related("product").order_by("pk")),
+        Prefetch("stock_reservations",queryset=StockReservation.objects.filter(organization=organization,
+            product__organization=organization).select_related("product")),
+    ).order_by("-created_at")
     page=Paginator(qs,50).get_page(request.GET.get("page"))
+    for order in page:
+        reservations={item.product_id:item for item in order.stock_reservations.all()}
+        progress=[]
+        for line in order.lines.all():
+            reservation=reservations.get(line.product_id)
+            fulfilled=reservation.quantity_fulfilled if reservation else Decimal("0.000")
+            if reservation is None:
+                status="Not reserved"
+            elif fulfilled>=line.quantity:
+                status="Fully dispatched"
+            elif order.status==SalesOrder.Status.CANCELLED:
+                status="Partially dispatched; remainder released" if fulfilled>0 else "Cancelled before dispatch"
+            elif fulfilled>0:
+                status="Partially dispatched"
+            else:
+                status="Awaiting dispatch"
+            progress.append({"line":line,"fulfilled":fulfilled,"status":status})
+        order.dispatch_progress=progress
     previous_url,next_url=_page_links(request,page)
     return render(request,"commerce/order_list.html",{"orders":page,"page_obj":page,"previous_url":previous_url,"next_url":next_url})
 

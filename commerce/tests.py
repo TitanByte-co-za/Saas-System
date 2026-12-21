@@ -18,7 +18,7 @@ from catalog.models import Category, Product, ProductCode, StockLocation
 from catalog.services import create_product
 from inventory.models import StockBalance, StockMovement, StockReservation
 from inventory.services import InsufficientStock, apply_stock_transaction
-from .models import Party, PartyImportBatch, ProductSupplierPreference, SupplierProductCode, PurchaseOrder, PurchaseOrderLine, Quote, SalesOrder, SalesReturn
+from .models import Party, PartyImportBatch, ProductSupplierPreference, SupplierProductCode, PurchaseOrder, PurchaseOrderLine, Quote, SalesOrder, SalesOrderLine, SalesReturn
 from .services import (CommerceError, approve_purchase_order, cancel_order, create_order,
                        dispatch_order, receive_purchase_order, create_quote, accept_quote, convert_quote_to_order,
                        create_sales_return, approve_sales_return, reject_sales_return, create_purchase_order)
@@ -1110,6 +1110,37 @@ class CommerceWorkflowTests(TestCase):
         response=self.client.post(f"/commerce/purchases/{po.pk}/lines/{line.pk}/receive/",{"quantity":"2","idempotency_key":uuid.uuid4()})
         self.assertEqual(response.status_code,302)
         self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,Decimal("12.000"))
+
+    def test_sales_order_list_shows_live_per_product_dispatch_progress_without_writes(self):
+        second=create_product(organization=self.org,actor=self.user,category=self.product.category,name="Dispatch progress item",existing_code="PROGRESS-2")
+        apply_stock_transaction(organization=self.org,actor=self.user,product_id=second.pk,kind="receive",
+            changes=[(self.location,Decimal("5"))],reason="Opening",idempotency_key=uuid.uuid4())
+        order=create_order(organization=self.org,actor=self.user,customer=self.customer,location=self.location,
+            lines=[(self.product.pk,"3","2.00"),(second.pk,"2","1.00")])
+        first_line=order.lines.get(product=self.product)
+        dispatch_order(organization=self.org,actor=self.user,order=order,idempotency_key=uuid.uuid4(),quantities={first_line.pk:"1.5"})
+        before={balance.product_id:balance.on_hand for balance in StockBalance.objects.filter(organization=self.org,location=self.location)}
+        self.client.force_login(self.user)
+        response=self.client.get(reverse("order_list"))
+        self.assertEqual(response.status_code,200)
+        order_in_list=response.context["orders"][0]
+        states={item["line"].product_id:item for item in order_in_list.dispatch_progress}
+        self.assertEqual(states[self.product.pk]["fulfilled"],Decimal("1.500"))
+        self.assertEqual(states[self.product.pk]["status"],"Partially dispatched")
+        self.assertEqual(states[second.pk]["status"],"Awaiting dispatch")
+        self.assertContains(response,"1.500 / 3.000 each · Partially dispatched")
+        self.assertEqual({balance.product_id:balance.on_hand for balance in StockBalance.objects.filter(organization=self.org,location=self.location)},before)
+
+        cancel_order(organization=self.org,actor=self.user,order=order)
+        response=self.client.get(reverse("order_list"))
+        states={item["line"].product_id:item for item in response.context["orders"][0].dispatch_progress}
+        self.assertEqual(states[self.product.pk]["status"],"Partially dispatched; remainder released")
+        self.assertEqual(states[second.pk]["status"],"Cancelled before dispatch")
+        legacy=SalesOrder.objects.create(organization=self.org,customer=self.customer,location=self.location,created_by=self.user)
+        SalesOrderLine.objects.create(order=legacy,product=self.product,quantity=Decimal("2"),unit_price=Decimal("1.00"))
+        response=self.client.get(reverse("order_list"))
+        legacy_display=next(item for item in response.context["orders"] if item.pk==legacy.pk)
+        self.assertEqual(legacy_display.dispatch_progress[0]["status"],"Not reserved")
 
     def test_repeat_purchase_order_prefills_open_balance_and_creates_fresh_draft_only(self):
         second=create_product(organization=self.org,actor=self.user,category=self.product.category,name="Repeat purchase item",existing_code="PUR-REPEAT")
