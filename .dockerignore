@@ -1,0 +1,11 @@
+.git
+.venv
+.audit-venv
+.cache
+__pycache__
+*.py[cod]
+db.sqlite3
+staticfiles
+.env
+.env.*
+*.log

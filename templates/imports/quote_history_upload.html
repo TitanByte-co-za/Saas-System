@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+{% block title %}Migrate quotation history · StockSystem{% endblock %}
+{% block content %}
+<div class="page-heading"><div><p class="eyebrow">DATA PORTABILITY</p><h1>Migrate quotation history</h1><p class="muted">Preview saved quotations before importing them as historical records.</p></div><a class="button secondary" href="{% url 'import_upload' %}">Back to imports</a></div>
+<section class="panel narrow">
+  <h2>Upload a commercial quote export</h2>
+  <p>Use a UTF-8 quotation CSV export from StockSystem (up to 5 MB and 5,000 rows). Enter a stable source workspace key and reuse it for later imports from that same source. An active owner, administrator, or manager must confirm source authority before commit.</p>
+  <p><strong>Accepted quotes remain Accepted.</strong> This migration creates quote records only. It does not create orders, reserve stock, email anyone, or link old enquiries. An accepted imported quote could later be manually converted using the normal quote workflow.</p>
+  <p>Customers and products must match exactly one active record in this destination workspace: customer name and product code are used. The export has no currency, tax, contact name, email, phone, or consent history, so those cannot be reconstructed. Saved description, quantity, price amount, status, source ID and creation time are retained. Products edited since the source quote was created have unverifiable historical units and are rejected.</p>
+  <form method="post" enctype="multipart/form-data">{% csrf_token %}
+    {% if form.non_field_errors %}<div class="form-error" role="alert">{{ form.non_field_errors }}</div>{% endif %}
+    <label for="{{ form.source_workspace_key.id_for_label }}">{{ form.source_workspace_key.label }}</label>{{ form.source_workspace_key }}{% for error in form.source_workspace_key.errors %}<span class="form-error">{{ error }}</span>{% endfor %}
+    <label for="{{ form.file.id_for_label }}">{{ form.file.label }}</label>{{ form.file }}{% for error in form.file.errors %}<span class="form-error">{{ error }}</span>{% endfor %}
+    <button class="button">Preview quotations</button>
+  </form>
+</section>
+<section class="panel"><h2>Recent quotation previews</h2>{% if batches %}<ul class="simple-list">{% for batch in batches %}<li><a href="{% url 'quote_history_import_detail' batch.id %}">{{ batch.original_filename }}</a><span>{{ batch.get_status_display }} · {{ batch.source_workspace_key }} · {{ batch.created_at }}</span></li>{% endfor %}</ul>{% else %}<p class="muted">No quotation migration previews yet.</p>{% endif %}</section>
+{% endblock %}

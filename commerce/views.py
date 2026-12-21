@@ -1,10 +1,11 @@
 from decimal import Decimal
 import csv
 from django.contrib import messages
+from django.core.exceptions import PermissionDenied
 from django.core.paginator import Paginator
-from django.db import IntegrityError
+from django.db import IntegrityError, transaction
 from django.http import Http404, HttpResponse, StreamingHttpResponse
-from django.db.models import Q, Count, Prefetch
+from django.db.models import Q, Count, Prefetch, Sum
 from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_GET, require_http_methods, require_POST
@@ -12,9 +13,9 @@ from accounts.services import WRITE_ROLES, STOCK_ROLES, membership_required
 from catalog.models import ProductCode
 from inventory.models import StockReservation
 from inventory.services import StockError
-from .forms import PartyForm, PartyImportUploadForm, SalesOrderForm, DispatchForm, BulkLineQuantityForm, QuoteForm, QuoteConvertForm, PurchaseOrderForm, ReceiveForm
-from .models import Party, Quote, SalesOrder, SalesOrderLine, DispatchRequest, PurchaseOrder, PurchaseOrderLine
-from .services import CommerceError, create_order, cancel_order, dispatch_order, create_quote, accept_quote, mark_quote_sent, convert_quote_to_order, create_purchase_order, approve_purchase_order, receive_purchase_order
+from .forms import PartyForm, PartyImportUploadForm, SalesOrderForm, DispatchForm, BulkLineQuantityForm, QuoteForm, QuoteConvertForm, PurchaseOrderForm, PurchaseOrderExpectedDeliveryDateForm, ReceiveForm, SalesEnquiryForm, SalesEnquiryManageForm, SalesInvoiceSettingsForm, InvoicePaymentForm
+from .models import Party, Quote, SalesOrder, SalesOrderLine, DispatchRequest, PurchaseOrder, PurchaseOrderLine, SalesEnquiry, SalesInvoice, SalesInvoiceSettings, InvoicePaymentRecord
+from .services import CommerceError, create_order, activate_imported_sales_order, cancel_order, dispatch_order, create_quote, update_sales_enquiry, accept_quote, mark_quote_sent, convert_quote_to_order, create_purchase_order, approve_purchase_order, receive_purchase_order, create_invoice_draft, issue_sales_invoice, cancel_sales_invoice_draft, record_invoice_payment
 
 class _CsvEcho:
     def write(self,value):
@@ -26,7 +27,7 @@ def commercial_records_export(request,kind):
     """Stream one type of this tenant's saved commercial documents and lines."""
     from django.utils.text import slugify
     from .reporting import COMMERCIAL_EXPORT_COLUMNS, commercial_export_rows
-    if kind not in {"quotes","orders","purchase-orders","returns","deliveries"}:
+    if kind not in {"quotes","orders","purchase-orders","returns","supplier-returns","deliveries"}:
         raise Http404
     organization=request.membership.organization
     writer=csv.writer(_CsvEcho())
@@ -266,7 +267,7 @@ def order_create(request):
     form=SalesOrderForm(request.POST or None,organization=org,initial=initial)
     if request.method=="POST" and form.is_valid():
         d=form.cleaned_data
-        try: order=create_order(organization=org,actor=request.user,customer=d["customer"],location=d["location"],lines=d["lines"])
+        try: order=create_order(organization=org,actor=request.user,customer=d["customer"],location=d["location"],lines=d["lines"],expected_units=d["expected_units"])
         except (CommerceError,StockError) as exc: form.add_error(None,str(exc))
         else: messages.success(request,"Order created and available stock reserved."); return redirect("order_detail",order_id=order.pk)
     return render(request,"commerce/order_form.html",{"form":form,"copy_source":copy_source,"copy_warning":copy_warning})
@@ -278,7 +279,72 @@ def order_detail(request,order_id):
     lines=order.lines.select_related("product").prefetch_related("product__codes").all()
     reservations=StockReservation.objects.filter(sales_order=order).select_related("product")
     dispatches=DispatchRequest.objects.filter(organization=org,sales_order=order).annotate(line_count=Count("lines")).order_by("-created_at")
-    return render(request,"commerce/order_detail.html",{"order":order,"lines":lines,"reservations":reservations,"dispatches":dispatches})
+    invoices=order.invoices.prefetch_related("lines","payment_records")
+    return render(request,"commerce/order_detail.html",{"order":order,"lines":lines,"reservations":reservations,"dispatches":dispatches,"invoices":invoices})
+
+@membership_required(WRITE_ROLES)
+@require_POST
+def invoice_create_from_order(request,order_id):
+    try: invoice=create_invoice_draft(organization=request.membership.organization,actor=request.user,order_id=order_id,
+        currency_confirmed=request.POST.get("confirm_currency")=="on")
+    except CommerceError as error:
+        messages.error(request,str(error)); return redirect("order_detail",order_id=order_id)
+    messages.success(request,"Draft invoice prepared from dispatched quantities. Review it before issuing.")
+    return redirect("sales_invoice_detail",invoice_id=invoice.pk)
+
+@membership_required(WRITE_ROLES)
+@require_POST
+def sales_invoice_issue(request,invoice_id):
+    try: invoice=issue_sales_invoice(organization=request.membership.organization,actor=request.user,invoice_id=invoice_id)
+    except CommerceError as error: messages.error(request,str(error))
+    else: messages.success(request,f"Invoice {invoice.invoice_number} issued.")
+    return redirect("sales_invoice_detail",invoice_id=invoice_id)
+
+@membership_required(WRITE_ROLES)
+@require_POST
+def sales_invoice_cancel(request,invoice_id):
+    try: cancel_sales_invoice_draft(organization=request.membership.organization,actor=request.user,invoice_id=invoice_id)
+    except CommerceError as error: messages.error(request,str(error))
+    else: messages.success(request,"Draft invoice cancelled.")
+    return redirect("sales_invoice_detail",invoice_id=invoice_id)
+
+@membership_required()
+def sales_invoice_list(request):
+    invoices=SalesInvoice.objects.filter(organization=request.membership.organization).select_related("sales_order")
+    return render(request,"commerce/invoice_list.html",{"invoices":invoices})
+
+@membership_required()
+@require_http_methods(["GET","POST"])
+def sales_invoice_detail(request,invoice_id):
+    invoice=get_object_or_404(SalesInvoice.objects.filter(organization=request.membership.organization).select_related("sales_order","sales_order__customer").prefetch_related("lines","payment_records"),pk=invoice_id)
+    form=InvoicePaymentForm(request.POST or None)
+    if request.method=="POST" and form.is_valid():
+        try:
+            record,created=record_invoice_payment(organization=request.membership.organization,actor=request.user,invoice_id=invoice.pk,
+                amount=form.cleaned_data["amount"],reference=form.cleaned_data["reference"],idempotency_key=form.cleaned_data["idempotency_key"])
+        except CommerceError as error: form.add_error(None,str(error))
+        else:
+            messages.success(request,"Manual payment record added." if created else "This payment was already recorded.")
+            return redirect("sales_invoice_detail",invoice_id=invoice.pk)
+    paid=invoice.payment_records.aggregate(total=Sum("amount"))["total"] or Decimal("0")
+    return render(request,"commerce/invoice_detail.html",{"invoice":invoice,"paid":paid,"balance":invoice.total_amount-paid,"payment_form":form})
+
+@membership_required(WRITE_ROLES)
+@require_http_methods(["GET","POST"])
+def sales_invoice_settings(request):
+    org=request.membership.organization
+    current,_=SalesInvoiceSettings.objects.get_or_create(organization=org)
+    form=SalesInvoiceSettingsForm(request.POST or None,instance=current)
+    if request.method=="POST" and form.is_valid():
+        data=form.cleaned_data
+        with transaction.atomic():
+            locked=SalesInvoiceSettings.objects.select_for_update().get(organization=org)
+            locked.currency_code=data["currency_code"]; locked.tax_rate=data["tax_rate"]
+            locked.tax_mode=data["tax_mode"]; locked.invoice_prefix=data["invoice_prefix"]
+            locked.save(update_fields=["currency_code","tax_rate","tax_mode","invoice_prefix","updated_at"])
+        messages.success(request,"Invoice defaults saved. Existing invoice snapshots are unchanged.")
+        return redirect("sales_invoice_settings")
+    return render(request,"commerce/invoice_settings.html",{"form":form})
 
 def _sales_order_document_lines(order,organization):
     lines=list(order.lines.select_related("product").prefetch_related("product__codes").order_by("pk"))
@@ -297,7 +363,11 @@ def _sales_order_document_lines(order,organization):
 @require_GET
 def order_confirmation(request,order_id):
     org=request.membership.organization
-    order=get_object_or_404(SalesOrder.objects.filter(organization=org).select_related("customer","location"),pk=order_id)
+    order=get_object_or_404(SalesOrder.objects.filter(
+        organization=org,
+    ).select_related("customer","location"),pk=order_id)
+    if order.status==SalesOrder.Status.DRAFT:
+        raise Http404
     response=render(request,"commerce/order_confirmation.html",{
         "order":order,"confirmation_lines":_sales_order_document_lines(order,org),
     })
@@ -324,12 +394,29 @@ def order_delivery_note(request,order_id,dispatch_id):
 def order_picking_list(request,order_id):
     """Render a tenant-scoped, read-only live worksheet for warehouse picking."""
     org=request.membership.organization
-    order=get_object_or_404(SalesOrder.objects.filter(organization=org).select_related("customer","location"),pk=order_id)
+    order=get_object_or_404(SalesOrder.objects.filter(
+        organization=org,
+    ).select_related("customer","location"),pk=order_id)
+    if order.status==SalesOrder.Status.DRAFT:
+        raise Http404
     response=render(request,"commerce/order_picking_list.html",{
         "order":order,"picking_lines":_sales_order_document_lines(order,org),
     })
     response["Cache-Control"]="private, no-store"
     return response
+
+@membership_required(WRITE_ROLES)
+@require_POST
+def order_activate_imported(request,order_id):
+    try:
+        order=activate_imported_sales_order(
+            organization=request.membership.organization,actor=request.user,order_id=order_id,
+        )
+    except (CommerceError,StockError) as error:
+        messages.error(request,str(error))
+    else:
+        messages.success(request,"Imported draft activated and available stock reserved.")
+    return redirect("order_detail",order_id=order_id)
 
 @membership_required(STOCK_ROLES)
 @require_http_methods(["GET","POST"])
@@ -409,9 +496,10 @@ def order_dispatch_bulk(request,order_id):
 @require_http_methods(["POST"])
 def order_cancel(request,order_id):
     order=get_object_or_404(SalesOrder,pk=order_id,organization=request.membership.organization)
+    was_imported_draft=order.status==SalesOrder.Status.DRAFT
     try: cancel_order(organization=request.membership.organization,actor=request.user,order=order)
     except CommerceError as exc: messages.error(request,str(exc))
-    else: messages.success(request,"Order cancelled and remaining reservations released.")
+    else: messages.success(request,"Imported draft cancelled; no reservations were released." if was_imported_draft else "Order cancelled and remaining reservations released.")
     return redirect("order_detail",order_id=order.pk)
 
 @membership_required()
@@ -420,6 +508,89 @@ def quote_list(request):
     page=Paginator(quotes,50).get_page(request.GET.get("page"))
     previous_url,next_url=_page_links(request,page)
     return render(request,"commerce/quote_list.html",{"quotes":page,"page_obj":page,"previous_url":previous_url,"next_url":next_url})
+
+@membership_required()
+@require_http_methods(["GET","POST"])
+@never_cache
+def enquiry_list(request):
+    organization=request.membership.organization
+    if request.method=="GET" and "q" in request.GET:
+        # Older/bookmarked links may contain sensitive enquiry text. Drop it
+        # immediately instead of reflecting or searching with URL data.
+        return redirect("enquiry_list")
+    parameters=request.POST if request.method=="POST" else request.GET
+    status=parameters.get("status","")[:16]
+    query=parameters.get("q","").strip()[:120] if request.method=="POST" else ""
+    enquiries=SalesEnquiry.objects.filter(organization=organization).select_related("customer","created_by")
+    if status in SalesEnquiry.Status.values:
+        enquiries=enquiries.filter(status=status)
+    else:
+        status=""
+    if query:
+        enquiries=enquiries.filter(
+            Q(subject__icontains=query)|Q(details__icontains=query)|Q(contact_name__icontains=query)|
+            Q(contact_email__icontains=query)|Q(customer__name__icontains=query)
+        )
+    page=Paginator(enquiries.order_by("-created_at","-pk"),50).get_page(parameters.get("page"))
+    return render(request,"commerce/enquiry_list.html",{
+        "enquiries":page,"page_obj":page,
+        "status_filter":status,"query":query,"status_choices":SalesEnquiry.Status.choices,
+    })
+
+@membership_required(WRITE_ROLES)
+@require_http_methods(["GET","POST"])
+@never_cache
+def enquiry_create(request):
+    organization=request.membership.organization
+    form=SalesEnquiryForm(request.POST or None,organization=organization)
+    if request.method=="POST" and form.is_valid():
+        enquiry=form.save(commit=False)
+        enquiry.organization=organization
+        enquiry.created_by=request.user
+        enquiry.save()
+        messages.success(request,"Customer enquiry recorded. It is visible to your workspace team.")
+        return redirect("enquiry_detail",enquiry_id=enquiry.pk)
+    return render(request,"commerce/enquiry_form.html",{"form":form})
+
+@membership_required()
+@require_GET
+@never_cache
+def enquiry_detail(request,enquiry_id):
+    from .enquiry_matching import assess_sales_enquiry
+    enquiry=get_object_or_404(SalesEnquiry.objects.filter(organization=request.membership.organization).select_related(
+        "customer","created_by","updated_by","source_quote",
+    ),pk=enquiry_id)
+    manage_form=SalesEnquiryManageForm(instance=enquiry,organization=request.membership.organization)
+    return render(request,"commerce/enquiry_detail.html",{
+        "enquiry":enquiry,"manage_form":manage_form,"can_manage":request.membership.role in WRITE_ROLES,
+        "source_quote":getattr(enquiry,"source_quote",None),
+        "identified_products":assess_sales_enquiry(organization=request.membership.organization,enquiry=enquiry),
+    })
+
+@membership_required(WRITE_ROLES)
+@require_POST
+@never_cache
+def enquiry_manage(request,enquiry_id):
+    from .enquiry_matching import assess_sales_enquiry
+    enquiry=get_object_or_404(SalesEnquiry.objects.filter(organization=request.membership.organization),pk=enquiry_id)
+    form=SalesEnquiryManageForm(request.POST,instance=enquiry,organization=request.membership.organization)
+    if form.is_valid():
+        try:
+            enquiry=update_sales_enquiry(organization=request.membership.organization,actor=request.user,
+                enquiry_id=enquiry.pk,customer=form.cleaned_data["customer"],priority=form.cleaned_data["priority"],
+                status=form.cleaned_data["status"])
+        except CommerceError as error:
+            form.add_error(None,str(error))
+        else:
+            messages.success(request,"Enquiry updated.")
+            return redirect("enquiry_detail",enquiry_id=enquiry.pk)
+    enquiry=get_object_or_404(SalesEnquiry.objects.filter(organization=request.membership.organization).select_related(
+        "customer","created_by","updated_by","source_quote",
+    ),pk=enquiry_id)
+    return render(request,"commerce/enquiry_detail.html",{
+        "enquiry":enquiry,"manage_form":form,"can_manage":True,"source_quote":getattr(enquiry,"source_quote",None),
+        "identified_products":assess_sales_enquiry(organization=request.membership.organization,enquiry=enquiry),
+    },status=400)
 
 @membership_required()
 @require_GET
@@ -441,13 +612,39 @@ def quote_document(request,quote_id):
 @membership_required(WRITE_ROLES)
 @require_http_methods(["GET","POST"])
 def quote_create(request):
-    org=request.membership.organization; form=QuoteForm(request.POST or None,organization=org)
+    org=request.membership.organization
+    enquiry_id=request.POST.get("enquiry_id") if request.method=="POST" else request.GET.get("enquiry_id")
+    enquiry=None
+    if enquiry_id:
+        try: enquiry_id=int(enquiry_id)
+        except (TypeError,ValueError,OverflowError): raise Http404
+        if enquiry_id<=0: raise Http404
+        enquiry=get_object_or_404(SalesEnquiry.objects.filter(organization=org).select_related("customer"),pk=enquiry_id)
+        if enquiry.status in (SalesEnquiry.Status.CLOSED,SalesEnquiry.Status.QUOTED) or not enquiry.customer_id:
+            messages.error(request,"Link this open enquiry to an active customer before creating its quotation.")
+            return redirect("enquiry_detail",enquiry_id=enquiry.pk)
+        if hasattr(enquiry,"source_quote"):
+            return redirect("enquiry_detail",enquiry_id=enquiry.pk)
+    initial={"customer":enquiry.customer_id} if enquiry and request.method=="GET" else None
+    raw_matched_product=request.GET.get("matched_product","") if request.method=="GET" else ""
+    if enquiry and initial is not None and raw_matched_product.isascii() and raw_matched_product.isdecimal() and len(raw_matched_product)<=19:
+        from .enquiry_matching import assess_sales_enquiry
+        matched_product_id=int(raw_matched_product)
+        match=next((row for row in assess_sales_enquiry(organization=org,enquiry=enquiry)
+            if row["product"].pk==matched_product_id),None)
+        if match is not None:
+            initial["product"]=matched_product_id
+            if match["requested_quantity"] is not None and not match["quantity_ambiguous"]:
+                initial["quantity"]=format(match["requested_quantity"],"f")
+    form=QuoteForm(request.POST or None,organization=org,initial=initial)
     if request.method=="POST" and form.is_valid():
         d=form.cleaned_data
-        try: quote=create_quote(organization=org,actor=request.user,customer=d["customer"],lines=d["lines"])
+        try: quote=create_quote(organization=org,actor=request.user,customer=d["customer"],lines=d["lines"],expected_units=d["expected_units"],source_enquiry=enquiry)
         except CommerceError as exc: form.add_error(None,str(exc))
-        else: messages.success(request,"Quote created. No stock has been reserved."); return redirect("quote_list")
-    return render(request,"commerce/quote_form.html",{"form":form})
+        else:
+            messages.success(request,"Quote created from the enquiry. No stock has been reserved.") if enquiry else messages.success(request,"Quote created. No stock has been reserved.")
+            return redirect("enquiry_detail",enquiry_id=enquiry.pk) if enquiry else redirect("quote_list")
+    return render(request,"commerce/quote_form.html",{"form":form,"source_enquiry":enquiry})
 
 @membership_required(WRITE_ROLES)
 @require_http_methods(["POST"])
@@ -485,6 +682,27 @@ def purchase_order_list(request):
     previous_url,next_url=_page_links(request,page)
     return render(request,"commerce/purchase_order_list.html",{"orders":page,"page_obj":page,"previous_url":previous_url,"next_url":next_url})
 
+@membership_required(WRITE_ROLES)
+@require_POST
+@transaction.atomic
+def purchase_order_expected_delivery_update(request,order_id):
+    organization=request.membership.organization
+    order=get_object_or_404(PurchaseOrder.objects.select_for_update().filter(organization=organization),pk=order_id)
+    if order.status!=PurchaseOrder.Status.APPROVED:
+        messages.error(request,"A supplier delivery date can only be recorded for an approved purchase order that is still open.")
+        return redirect("purchase_order_list")
+    form=PurchaseOrderExpectedDeliveryDateForm(request.POST)
+    if not form.is_valid():
+        messages.error(request,"Enter a valid expected delivery date or leave it blank to clear the date.")
+        return redirect("purchase_order_list")
+    order.expected_delivery_date=form.cleaned_data["expected_delivery_date"]
+    order.save(update_fields=("expected_delivery_date",))
+    if order.expected_delivery_date:
+        messages.success(request,"Supplier expected delivery date saved. TitanByte will flag it for review if the order remains open after that date.")
+    else:
+        messages.success(request,"Supplier expected delivery date cleared.")
+    return redirect("purchase_order_list")
+
 @membership_required()
 @require_GET
 def purchase_order_document(request,order_id):
@@ -514,6 +732,34 @@ def purchase_order_from_suggestions(request):
         messages.error(request,str(exc))
         return redirect("reorder_list")
     return redirect(f"{reverse('purchase_order_create')}?{urlencode({'suggestion':token})}")
+
+@membership_required(WRITE_ROLES)
+@require_POST
+def purchase_order_prepare_preferred_drafts(request):
+    from .services import prepare_preferred_reorder_drafts
+    try:
+        orders, skipped = prepare_preferred_reorder_drafts(
+            organization=request.membership.organization,
+            actor=request.user,
+        )
+    except CommerceError as error:
+        messages.error(request, str(error))
+        return redirect("reorder_list")
+    if orders:
+        from .models import PurchaseOrderLine
+        line_count=PurchaseOrderLine.objects.filter(order_id__in=[order.pk for order in orders]).count()
+        messages.success(request,
+            f"Prepared {len(orders)} draft purchase order(s) with {line_count} suggested line(s). "
+            "Review and approve each draft before ordering; no supplier was contacted.")
+    elif skipped["already_in_draft"]:
+        messages.info(request, "Every eligible replenishment suggestion is already included in a draft purchase order.")
+    elif skipped["no_active_preference"]:
+        messages.info(request, "No draft was prepared because due products need an active preferred supplier.")
+    else:
+        messages.info(request, "There are no current replenishment suggestions to prepare.")
+    if skipped["no_active_preference"]:
+        messages.info(request, f"{skipped['no_active_preference']} due product(s) without an active preferred supplier were left for manual selection.")
+    return redirect("reorder_list")
 
 @membership_required(WRITE_ROLES)
 @require_http_methods(["GET","POST"])
@@ -571,7 +817,7 @@ def purchase_order_create(request):
     form=PurchaseOrderForm(request.POST or None,organization=org,initial=initial)
     if request.method=="POST" and form.is_valid():
         d=form.cleaned_data
-        try: order=create_purchase_order(organization=org,actor=request.user,supplier=d["supplier"],location=d["location"],lines=d["lines"],suggestion_token=d["suggestion_token"] or None)
+        try: order=create_purchase_order(organization=org,actor=request.user,supplier=d["supplier"],location=d["location"],lines=d["lines"],suggestion_token=d["suggestion_token"] or None,expected_units=d["expected_units"])
         except CommerceError as exc: form.add_error(None,str(exc))
         else: messages.success(request,"Draft purchase order created. Approve it before receiving stock."); return redirect("purchase_order_list")
     has_suppliers=Party.objects.filter(organization=org,kind=Party.Kind.SUPPLIER,is_archived=False).exists()
@@ -710,3 +956,51 @@ def sales_return_detail(request,return_id):
         except CommerceError as exc: messages.error(request,str(exc))
         else: messages.success(request,"Return rejected. No stock was changed."); return redirect("sales_return_detail",return_id=record.pk)
     return render(request,"commerce/sales_return_detail.html",{"sales_return":record,"line":record.lines.select_related("order_line__product","stock_transaction").first(),"form":form,"can_review":can_review})
+
+@membership_required()
+def supplier_return_list(request):
+    from .models import SupplierReturn
+    rows=SupplierReturn.objects.filter(organization=request.membership.organization).select_related(
+        "purchase_order__supplier","purchase_order__location","created_by","dispatched_by",
+    ).prefetch_related("lines__purchase_order_line__product").order_by("-created_at","-pk")
+    page=Paginator(rows,50).get_page(request.GET.get("page"))
+    previous_url,next_url=_page_links(request,page)
+    return render(request,"commerce/supplier_return_list.html",{"returns":page,"page_obj":page,"previous_url":previous_url,"next_url":next_url})
+
+@membership_required(STOCK_ROLES)
+@require_http_methods(["GET","POST"])
+def supplier_return_create(request):
+    from .forms import SupplierReturnForm
+    from .services import create_supplier_return
+    org=request.membership.organization
+    form=SupplierReturnForm(request.POST or None,organization=org)
+    if request.method=="POST" and form.is_valid():
+        data=form.cleaned_data
+        try:
+            record,created=create_supplier_return(
+                organization=org,actor=request.user,purchase_order_line_id=data["purchase_order_line"].pk,
+                quantity=data["quantity"],reason=data["reason"],idempotency_key=data["idempotency_key"],
+            )
+        except CommerceError as exc: form.add_error(None,str(exc))
+        else:
+            messages.success(request,"Supplier return is ready for manager dispatch." if created else "This supplier return request was already recorded.")
+            return redirect("supplier_return_detail",return_id=record.pk)
+    return render(request,"commerce/supplier_return_form.html",{"form":form})
+
+@membership_required()
+@require_http_methods(["GET","POST"])
+def supplier_return_detail(request,return_id):
+    from .models import SupplierReturn
+    from .services import dispatch_supplier_return
+    org=request.membership.organization
+    record=get_object_or_404(SupplierReturn.objects.filter(organization=org).select_related(
+        "purchase_order__supplier","purchase_order__location","created_by","dispatched_by",
+    ).prefetch_related("lines__purchase_order_line__product","lines__stock_transaction"),pk=return_id)
+    can_dispatch=request.membership.role in ("owner","admin","manager")
+    if request.method=="POST" and request.POST.get("action")=="dispatch" and not can_dispatch:
+        raise PermissionDenied
+    if request.method=="POST" and can_dispatch and request.POST.get("action")=="dispatch":
+        try: dispatch_supplier_return(organization=org,actor=request.user,return_id=record.pk)
+        except (CommerceError,StockError) as exc: messages.error(request,str(exc))
+        else: messages.success(request,"Supplier return dispatched. Stock was reduced and recorded in the movement ledger."); return redirect("supplier_return_detail",return_id=record.pk)
+    return render(request,"commerce/supplier_return_detail.html",{"supplier_return":record,"line":record.lines.select_related("purchase_order_line__product","stock_transaction").first(),"can_dispatch":can_dispatch})

@@ -1,1 +1,12 @@
-{% extends "base.html" %}{% block title %}New quote · TitanByte{% endblock %}{% block content %}<header class="page-header"><div><p class="eyebrow">Sales</p><h1>New quote</h1><p>Creating a quote does not reserve stock.</p></div></header><section class="panel form-panel"><form method="post">{% csrf_token %}{% if form.non_field_errors %}<div class="form-errors">{{ form.non_field_errors }}</div>{% endif %}{% for field in form %}<div class="field"><label for="{{ field.id_for_label }}">{{ field.label }}</label>{{ field }}{{ field.errors }}</div>{% endfor %}<div class="form-actions"><button class="button" type="submit">Save quote</button><a href="{% url 'quote_list' %}">Cancel</a></div></form></section>{% endblock %}
+{% extends "base.html" %}{% load static %}
+{% block title %}New quote · TitanByte{% endblock %}
+{% block content %}
+<header class="page-header"><div><p class="eyebrow">Sales</p><h1>New quote</h1>{% if source_enquiry %}<p>Quote for enquiry #{{ source_enquiry.pk }} · {{ source_enquiry.subject }}</p>{% endif %}<p>Creating a quote does not reserve stock or send a message.</p></div></header>
+<section class="panel form-panel"><form method="post">{% csrf_token %}
+  {% if source_enquiry %}<input type="hidden" name="enquiry_id" value="{{ source_enquiry.pk }}">{% endif %}
+  {% if form.non_field_errors %}<div class="form-errors">{{ form.non_field_errors }}</div>{% endif %}
+  {% for field in form %}<div class="field">{% if field.is_hidden %}{{ field }}{% else %}<label for="{{ field.id_for_label }}">{{ field.label }}</label>{{ field }}{% endif %}{{ field.errors }}</div>{% endfor %}
+  <div class="form-actions"><button class="button" type="submit">Save quote</button><a href="{% if source_enquiry %}{% url 'enquiry_detail' enquiry_id=source_enquiry.pk %}{% else %}{% url 'quote_list' %}{% endif %}">Cancel</a></div>
+</form></section>
+<script src="{% static 'product_unit_snapshot.js' %}" defer></script>
+{% endblock %}

@@ -1,0 +1,3 @@
+{% extends "base.html" %}
+{% block title %}Confirm account email · TitanByte{% endblock %}
+{% block content %}<section class="panel narrow"><p class="eyebrow">ACCOUNT SECURITY</p><h1>Confirm email change</h1><p>Change your sign-in email to <strong>{{ verification.email }}</strong>?</p><p>This link can be used once and expires after 30 minutes.</p><form method="post">{% csrf_token %}<button class="button" type="submit">Confirm new email</button></form></section>{% endblock %}

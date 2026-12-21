@@ -1,0 +1,6 @@
+{% extends "base.html" %}
+{% block title %}Invoice defaults · TitanByte{% endblock %}
+{% block content %}
+<header class="page-header"><div><p class="eyebrow">Workspace settings</p><h1>Invoice defaults</h1><p>These values are copied into new drafts and never alter existing invoice snapshots.</p></div></header>
+<section class="panel"><p>Tax settings are configurable operational values. Confirm local invoicing requirements before relying on them for statutory documents.</p><form method="post">{% csrf_token %}{{ form.as_p }}<button type="submit">Save invoice defaults</button></form></section>
+{% endblock %}

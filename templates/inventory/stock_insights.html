@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block title %}Stock insights · StockSystem{% endblock %}
+{% block content %}
+<header class="page-heading"><div><p class="eyebrow">STOCK CONTROL</p><h1>Stock insights</h1><p class="muted">Recorded issue activity over the last {{ days }} days, shown alongside current on-hand quantity and enabled reorder rules. This is historical activity, not a demand forecast.</p></div><div class="actions"><a class="button secondary" href="{% url 'stock_insights_export' %}">Export insights CSV</a><a class="button secondary" href="{% url 'reorder_list' %}">Review replenishment</a><a class="button secondary" href="{% url 'movement_list' %}">Stock activity</a></div></header>
+<section class="panel"><h2>Recent usage by location</h2><p class="muted">Issue totals and daily averages use each product's unit. Receipts, transfers, adjustments and unrecorded sales are excluded. Zero recorded issues do not prove there was no demand.</p>
+<div class="table-scroll"><table><thead><tr><th>Product</th><th>Location</th><th>On hand</th><th>Issued, last {{ days }} days</th><th>Average per day</th><th>Reorder point</th><th>Rule status</th></tr></thead><tbody>
+{% for balance in balances %}<tr><td><a href="{% url 'product_detail' balance.product_id %}">{{ balance.product.name }}</a> <code>{{ balance.product.primary_code }}</code></td><td>{{ balance.location.name }}</td><td>{{ balance.on_hand }} {{ balance.product.unit }}</td><td>{{ balance.issued_quantity }} {{ balance.product.unit }}</td><td>{{ balance.average_daily_issue|floatformat:3 }} {{ balance.product.unit }}/day</td><td>{% if balance.reorder_point != None %}{{ balance.reorder_point }} {{ balance.product.unit }}{% else %}—{% endif %}</td><td>{{ balance.reorder_state }}</td></tr>{% empty %}<tr><td colspan="7">No active product stock balances are available yet.</td></tr>{% endfor %}
+</tbody></table></div></section>
+{% include "pagination.html" with page=balances label="Stock insight row" previous_url=previous_url next_url=next_url %}
+{% endblock %}

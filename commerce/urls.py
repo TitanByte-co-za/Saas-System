@@ -1,14 +1,32 @@
 from django.urls import path
 from . import views
+from .supplier_offer_views import supplier_offer_list, supplier_offer_create, supplier_offer_export
 from .models import Party
 
 urlpatterns = [
+ path("invoices/",views.sales_invoice_list,name="sales_invoice_list"),
+ path("invoices/settings/",views.sales_invoice_settings,name="sales_invoice_settings"),
+ path("invoices/<int:invoice_id>/",views.sales_invoice_detail,name="sales_invoice_detail"),
+ path("invoices/<int:invoice_id>/issue/",views.sales_invoice_issue,name="sales_invoice_issue"),
+ path("invoices/<int:invoice_id>/cancel/",views.sales_invoice_cancel,name="sales_invoice_cancel"),
+ path("orders/<int:order_id>/invoices/draft/",views.invoice_create_from_order,name="invoice_create_from_order"),
+ path("purchases/offers/",supplier_offer_list,name="supplier_offer_list"),
+ path("purchases/offers/new/",supplier_offer_create,name="supplier_offer_create"),
+ path("purchases/offers/export.csv",supplier_offer_export,name="supplier_offer_export"),
+ path("enquiries/",views.enquiry_list,name="enquiry_list"),
+ path("enquiries/new/",views.enquiry_create,name="enquiry_create"),
+ path("enquiries/<int:enquiry_id>/",views.enquiry_detail,name="enquiry_detail"),
+ path("enquiries/<int:enquiry_id>/manage/",views.enquiry_manage,name="enquiry_manage"),
  path("reports/",views.operations_report,name="operations_report"),
  path("reports/export.csv",views.operations_report_export,name="operations_report_export"),
  path("returns/",views.sales_return_list,name="sales_return_list"),
  path("returns/export.csv",views.commercial_records_export,{"kind":"returns"},name="sales_return_export"),
  path("returns/new/",views.sales_return_create,name="sales_return_create"),
  path("returns/<int:return_id>/",views.sales_return_detail,name="sales_return_detail"),
+ path("purchases/returns/",views.supplier_return_list,name="supplier_return_list"),
+ path("purchases/returns/export.csv",views.commercial_records_export,{"kind":"supplier-returns"},name="supplier_return_export"),
+ path("purchases/returns/new/",views.supplier_return_create,name="supplier_return_create"),
+ path("purchases/returns/<int:return_id>/",views.supplier_return_detail,name="supplier_return_detail"),
  path("customers/",views.party_list,{"kind":Party.Kind.CUSTOMER},name="customer_list"),
  path("customers/export.csv",views.party_export,{"kind":Party.Kind.CUSTOMER},name="customer_export"),
  path("customers/import/",views.party_import_upload,{"kind":Party.Kind.CUSTOMER},name="customer_import"),
@@ -31,12 +49,14 @@ urlpatterns = [
  path("orders/<int:order_id>/",views.order_detail,name="order_detail"),path("orders/<int:order_id>/confirmation/",views.order_confirmation,name="order_confirmation"),path("orders/<int:order_id>/picking-list/",views.order_picking_list,name="order_picking_list"),path("orders/<int:order_id>/deliveries/<int:dispatch_id>/",views.order_delivery_note,name="order_delivery_note"),path("orders/<int:order_id>/lines/<int:line_id>/dispatch/",views.order_dispatch,name="order_dispatch"),
  path("orders/<int:order_id>/dispatch/",views.order_dispatch_bulk,name="order_dispatch_bulk"),
  path("orders/<int:order_id>/cancel/",views.order_cancel,name="order_cancel"),
+ path("orders/<int:order_id>/activate-imported/",views.order_activate_imported,name="order_activate_imported"),
  path("quotes/",views.quote_list,name="quote_list"),path("quotes/export.csv",views.commercial_records_export,{"kind":"quotes"},name="quote_export"),path("quotes/new/",views.quote_create,name="quote_create"),
  path("quotes/<int:quote_id>/document/",views.quote_document,name="quote_document"),
  path("quotes/<int:quote_id>/accept/",views.quote_accept,name="quote_accept"),path("quotes/<int:quote_id>/convert/",views.quote_convert,name="quote_convert"),
  path("quotes/<int:quote_id>/sent/",views.quote_mark_sent,name="quote_mark_sent"),
- path("purchases/",views.purchase_order_list,name="purchase_order_list"),path("purchases/export.csv",views.commercial_records_export,{"kind":"purchase-orders"},name="purchase_order_export"),path("purchases/from-suggestions/",views.purchase_order_from_suggestions,name="purchase_order_from_suggestions"),path("purchases/new/",views.purchase_order_create,name="purchase_order_create"),
+ path("purchases/",views.purchase_order_list,name="purchase_order_list"),path("purchases/export.csv",views.commercial_records_export,{"kind":"purchase-orders"},name="purchase_order_export"),path("purchases/from-suggestions/",views.purchase_order_from_suggestions,name="purchase_order_from_suggestions"),path("purchases/prepare-preferred-reorders/",views.purchase_order_prepare_preferred_drafts,name="purchase_order_prepare_preferred_drafts"),path("purchases/new/",views.purchase_order_create,name="purchase_order_create"),
  path("purchases/<int:order_id>/document/",views.purchase_order_document,name="purchase_order_document"),
  path("purchases/<int:order_id>/approve/",views.purchase_order_approve,name="purchase_order_approve"),path("purchases/<int:order_id>/lines/<int:line_id>/receive/",views.purchase_order_receive,name="purchase_order_receive"),
+ path("purchases/<int:order_id>/expected-delivery/",views.purchase_order_expected_delivery_update,name="purchase_order_expected_delivery_update"),
  path("purchases/<int:order_id>/receive/",views.purchase_order_receive_bulk,name="purchase_order_receive_bulk"),
 ]

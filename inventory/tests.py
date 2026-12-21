@@ -3,18 +3,21 @@ import csv
 import io
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
-from threading import Barrier
+from threading import Barrier, Event
+from time import monotonic, sleep
+from unittest.mock import patch
 from django.db import connections
+from django.core.management import call_command
 from django.contrib.auth.models import User
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import Client, TestCase, TransactionTestCase, skipUnlessDBFeature
 from django.urls import reverse
 from accounts.models import Membership, Organization
 from catalog.models import Category, Product, ProductCode, StockLocation
-from catalog.services import create_product
-from .models import StockBalance, StockMovement, StockTransaction, StockReservation, ReorderRule, ReorderAlert, Stocktake, StocktakeLine
+from catalog.services import create_product, update_product, lock_products_for_quantity_history
+from .models import StockBalance, StockMovement, StockTransaction, StockReservation, ReorderRule, ReorderAlert, Stocktake, StocktakeLine, StocktakeCycle
 from .services import IdempotencyConflict, InsufficientStock, StockError, apply_stock_transaction, reorder_recommendations, set_stock_count
-from .stocktakes import create_stocktake, record_stocktake_count, record_stocktake_counts, post_stocktake, restart_stocktake, cancel_stocktake
+from .stocktakes import create_stocktake, create_stocktake_cycle, record_stocktake_count, record_stocktake_counts, post_stocktake, restart_stocktake, cancel_stocktake
 from .stocktake_csv import WORKSHEET_COLUMNS, record_stocktake_csv_counts, stocktake_worksheet_csv
 
 class InventoryTests(TestCase):
@@ -29,6 +32,82 @@ class InventoryTests(TestCase):
 
     def apply(self, kind, key=None, changes=None, reason="Initial count"):
         return apply_stock_transaction(organization=self.organization, actor=self.user, product_id=self.product.pk, kind=kind, changes=changes or [(self.location, Decimal("10"))], reason=reason, idempotency_key=key or uuid.uuid4())
+
+    def test_manual_quantity_service_rejects_stale_unit_snapshot_before_writing(self):
+        Product.objects.filter(pk=self.product.pk).update(unit="box")
+        with self.assertRaisesMessage(StockError, "product's unit changed"):
+            apply_stock_transaction(organization=self.organization,actor=self.user,product_id=self.product.pk,kind="receive",changes=[(self.location,Decimal("2"))],reason="Old form",idempotency_key=uuid.uuid4(),expected_unit="each")
+        self.assertFalse(StockTransaction.objects.exists())
+
+    def test_stock_form_updates_hidden_snapshot_for_product_selection_and_scan(self):
+        self.client.force_login(self.user)
+        response=self.client.get(reverse("transaction_create"))
+        self.assertContains(response,"data-unit-map")
+        self.assertContains(response,"data-code-map")
+        self.assertContains(response,"product_unit_snapshot.js")
+
+    def test_stock_insights_show_recent_issue_totals_and_reorder_state_tenant_scoped(self):
+        self.client.force_login(self.user)
+        self.apply(StockTransaction.Kind.RECEIVE,changes=[(self.location,Decimal("12"))])
+        self.apply(StockTransaction.Kind.ISSUE,changes=[(self.location,Decimal("-6"))],reason="Recorded customer issue")
+        ReorderRule.objects.create(organization=self.organization,product=self.product,location=self.location,
+            reorder_point=Decimal("7"),target_level=Decimal("14"))
+        foreign=Organization.objects.create(name="Private insights")
+        foreign_user=User.objects.create_user(username="insights-other",password="test-pass-12345")
+        Membership.objects.create(user=foreign_user,organization=foreign,role=Membership.Role.OWNER)
+        foreign_category=Category.objects.create(organization=foreign,name="Other",code_prefix="OTH")
+        foreign_product=create_product(organization=foreign,actor=foreign_user,category=foreign_category,name="Private part")
+        foreign_location=StockLocation.objects.create(organization=foreign,name="Private",code="PRIV")
+        apply_stock_transaction(organization=foreign,actor=foreign_user,product_id=foreign_product.pk,kind="receive",
+            changes=[(foreign_location,Decimal("99"))],reason="Private",idempotency_key=uuid.uuid4())
+        response=self.client.get(reverse("stock_insights"))
+        self.assertEqual(response.status_code,200)
+        self.assertContains(response,"last 30 days")
+        self.assertContains(response,"6.000 each")
+        self.assertContains(response,"0.200 each/day")
+        self.assertContains(response,"Below reorder point")
+        self.assertNotContains(response,"Private part")
+
+    def test_stock_insights_require_membership(self):
+        response=Client().get(reverse("stock_insights"))
+        self.assertEqual(response.status_code,302)
+
+    def test_stock_insights_export_is_tenant_scoped_formula_safe_and_private(self):
+        self.client.force_login(self.user)
+        product=Product.objects.get(pk=self.product.pk)
+        Product.objects.filter(pk=product.pk).update(name="=2+2")
+        StockLocation.objects.filter(pk=self.location.pk).update(name="@warehouse")
+        self.apply(StockTransaction.Kind.RECEIVE,changes=[(self.location,Decimal("8"))])
+        self.apply(StockTransaction.Kind.ISSUE,changes=[(self.location,Decimal("-3"))],reason="Recorded issue")
+        foreign=Organization.objects.create(name="Private stock insights")
+        foreign_user=User.objects.create_user(username="private-insights-owner",password="test-pass-12345")
+        Membership.objects.create(user=foreign_user,organization=foreign,role=Membership.Role.OWNER)
+        foreign_category=Category.objects.create(organization=foreign,name="Private",code_prefix="PRI")
+        foreign_product=create_product(organization=foreign,actor=foreign_user,category=foreign_category,name="Secret stock")
+        foreign_location=StockLocation.objects.create(organization=foreign,name="Secret location",code="SECR")
+        apply_stock_transaction(organization=foreign,actor=foreign_user,product_id=foreign_product.pk,kind="receive",
+            changes=[(foreign_location,Decimal("90"))],reason="Private",idempotency_key=uuid.uuid4())
+
+        response=self.client.get(reverse("stock_insights_export"))
+        content=b"".join(response.streaming_content).decode("utf-8")
+
+        self.assertEqual(response.status_code,200)
+        self.assertEqual(response["Cache-Control"],"private, no-store")
+        self.assertEqual(response["X-Content-Type-Options"],"nosniff")
+        self.assertIn("Historical recorded issue activity only; this is not a demand forecast.",content)
+        self.assertIn("'=2+2",content)
+        self.assertIn("'@warehouse",content)
+        self.assertIn("3.000",content)
+        self.assertNotIn("Secret stock",content)
+
+    def test_reorder_rule_create_rejects_a_stale_unit_form(self):
+        self.client.force_login(self.user)
+        Product.objects.filter(pk=self.product.pk).update(unit="case")
+        response=self.client.post(reverse("reorder_rule_create"),{"product":self.product.pk,"location":self.location.pk,
+            "reorder_point":"2","target_level":"8","is_enabled":"on","expected_unit":"each"})
+        self.assertEqual(response.status_code,200)
+        self.assertContains(response,"out of date")
+        self.assertFalse(ReorderRule.objects.exists())
 
     def test_receipt_and_issue_keep_balance_equal_to_signed_ledger(self):
         self.apply(StockTransaction.Kind.RECEIVE)
@@ -187,7 +266,7 @@ class InventoryTests(TestCase):
         self.apply("receive",changes=[(self.location,Decimal("5"))])
         response=self.client.post(reverse("transaction_create"),{
             "kind":"adjust","product":self.product.pk,"source_location":self.location.pk,
-            "quantity":"-2","reason":"Counted lower","idempotency_key":str(uuid.uuid4()),
+            "expected_unit":"each","quantity":"-2","reason":"Counted lower","idempotency_key":str(uuid.uuid4()),
         })
         self.assertEqual(response.status_code,302)
         self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,Decimal("3.000"))
@@ -196,7 +275,7 @@ class InventoryTests(TestCase):
         self.apply("receive",changes=[(self.location,Decimal("10"))])
         self.client.force_login(self.user)
         payload={"kind":"adjust","adjustment_mode":"count","product":self.product.pk,
-            "source_location":self.location.pk,"quantity":"7","reason":"Physical recount",
+            "expected_unit":"each","source_location":self.location.pk,"quantity":"7","reason":"Physical recount",
             "idempotency_key":str(uuid.uuid4())}
         response=self.client.post(reverse("transaction_create"),payload)
         self.assertEqual(response.status_code,302)
@@ -218,7 +297,7 @@ class InventoryTests(TestCase):
         self.client.force_login(self.user)
         response=self.client.post(reverse("transaction_create"),{
             "kind":"adjust","adjustment_mode":"count","product":self.product.pk,
-            "source_location":self.location.pk,"quantity":"3","reason":"Count below reservation",
+            "expected_unit":"each","source_location":self.location.pk,"quantity":"3","reason":"Count below reservation",
             "idempotency_key":str(uuid.uuid4()),
         })
         self.assertEqual(response.status_code,200)
@@ -251,7 +330,7 @@ class InventoryTests(TestCase):
         for code in (self.product.primary_code,"alt-filter"):
             response=self.client.post(reverse("transaction_create"),{
                 "kind":"receive","scan_code":code,"source_location":self.location.pk,
-                "quantity":"1","reason":"Scanned receipt","idempotency_key":str(uuid.uuid4()),
+                "expected_unit":"each","quantity":"1","reason":"Scanned receipt","idempotency_key":str(uuid.uuid4()),
             })
             self.assertEqual(response.status_code,302)
         self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,Decimal("2.000"))
@@ -264,7 +343,7 @@ class InventoryTests(TestCase):
         foreign_product=create_product(organization=other,actor=other_user,category=other_category,name="Foreign")
         other_product=create_product(organization=self.organization,actor=self.user,category=self.product.category,name="Other local")
         self.client.force_login(self.user)
-        base={"kind":"receive","source_location":self.location.pk,"quantity":"1","reason":"Scanner","idempotency_key":str(uuid.uuid4())}
+        base={"kind":"receive","source_location":self.location.pk,"quantity":"1","expected_unit":"each","reason":"Scanner","idempotency_key":str(uuid.uuid4())}
         for code in ("UNKNOWN-001",foreign_product.primary_code):
             response=self.client.post(reverse("transaction_create"),{**base,"scan_code":code})
             self.assertEqual(response.status_code,200)
@@ -285,9 +364,39 @@ class ReorderRuleTests(TestCase):
         self.client.force_login(self.user)
 
     def create_rule(self,**overrides):
-        values={"product":self.product.pk,"location":self.location.pk,"reorder_point":"7","target_level":"12","is_enabled":"on"}
+        values={"product":self.product.pk,"expected_unit":"each","location":self.location.pk,"reorder_point":"7","target_level":"12","is_enabled":"on"}
         values.update(overrides)
         return self.client.post(reverse("reorder_rule_create"),values)
+
+    def test_reconciliation_command_is_idempotent_scoped_and_does_not_change_stock(self):
+        from .models import ReorderAlert
+        self.assertEqual(self.create_rule().status_code,302)
+        foreign=Organization.objects.create(name="Other command tenant")
+        foreign_user=User.objects.create_user(username="command-foreign-owner",password="test-pass-12345")
+        Membership.objects.create(user=foreign_user,organization=foreign,role=Membership.Role.OWNER)
+        foreign_category=Category.objects.create(organization=foreign,name="Parts",code_prefix="OTH")
+        foreign_product=create_product(organization=foreign,actor=foreign_user,category=foreign_category,name="Other filter")
+        foreign_location=StockLocation.objects.create(organization=foreign,name="Other",code="OTHR")
+        ReorderRule.objects.create(organization=foreign,product=foreign_product,location=foreign_location,
+            reorder_point=Decimal("7"),target_level=Decimal("12"))
+
+        output=io.StringIO()
+        initial_balance_count=StockBalance.objects.count()
+        initial_transaction_count=StockTransaction.objects.count()
+        call_command("reconcile_reorder_alerts",stdout=output)
+        self.assertEqual(ReorderAlert.objects.filter(status=ReorderAlert.Status.ACTIVE).count(),2)
+        self.assertEqual(ReorderAlert.objects.filter(rule__organization=self.org).count(),1)
+        self.assertEqual(StockBalance.objects.count(),initial_balance_count)
+        self.assertEqual(StockTransaction.objects.count(),initial_transaction_count)
+        self.assertIn("2 workspace(s)",output.getvalue())
+
+        call_command("reconcile_reorder_alerts",stdout=io.StringIO())
+        self.assertEqual(ReorderAlert.objects.filter(status=ReorderAlert.Status.ACTIVE).count(),2)
+        apply_stock_transaction(organization=self.org,actor=self.user,product_id=self.product.pk,kind=StockTransaction.Kind.RECEIVE,
+            changes=[(self.location,Decimal("8"))],reason="Replenished",idempotency_key=uuid.uuid4())
+        call_command("reconcile_reorder_alerts",stdout=io.StringIO())
+        self.assertEqual(ReorderAlert.objects.filter(rule__organization=self.org,status=ReorderAlert.Status.RESOLVED).count(),1)
+        self.assertEqual(ReorderAlert.objects.filter(rule__organization=foreign,status=ReorderAlert.Status.ACTIVE).count(),1)
 
     def test_rule_suggests_without_balance_then_tracks_reservations_and_approved_inbound(self):
         from commerce.models import Party
@@ -416,6 +525,107 @@ class StocktakeTests(TestCase):
         writer.writerows(rows)
         return output.getvalue().encode()
 
+    def test_multi_location_cycle_captures_each_site_and_tracks_independent_posting(self):
+        branch=StockLocation.objects.create(organization=self.org,name="Branch",code="BRANCH")
+        apply_stock_transaction(organization=self.org,actor=self.user,product_id=self.product.pk,kind="receive",changes=[(branch,Decimal("4"))],reason="Branch opening",idempotency_key=uuid.uuid4())
+        self.client.force_login(self.user)
+        response=self.client.post(reverse("stocktake_cycle_create"),{"name":"Quarterly warehouse count","locations":[str(branch.pk),str(self.location.pk)]})
+        self.assertEqual(response.status_code,302)
+        cycle=StocktakeCycle.objects.get(organization=self.org)
+        self.assertRedirects(response,reverse("stocktake_cycle_detail",args=(cycle.pk,)))
+        children=list(cycle.stocktakes.select_related("location").order_by("location_id"))
+        self.assertEqual(len(children),2)
+        expected={item.location_id:item.lines.get(product=self.product).expected_quantity for item in children}
+        self.assertEqual(expected,{self.location.pk:Decimal("10.000"),branch.pk:Decimal("4.000")})
+        self.assertContains(self.client.get(reverse("stocktake_cycle_detail",args=(cycle.pk,))),"0 / 1")
+        for stocktake in children:
+            line=stocktake.lines.get(product=self.product)
+            record_stocktake_count(organization=self.org,actor=self.user,line_id=line.pk,raw_quantity=line.expected_quantity)
+        posted=post_stocktake(organization=self.org,actor=self.user,stocktake_id=children[0].pk)
+        self.assertEqual(posted.status,Stocktake.Status.POSTED)
+        children[1].refresh_from_db()
+        self.assertEqual(children[1].status,Stocktake.Status.OPEN)
+        response=self.client.get(reverse("stocktake_cycle_detail",args=(cycle.pk,)))
+        self.assertContains(response,"Posted")
+        self.assertEqual(response.context["summary"]["posted"],1)
+        self.assertEqual(response.context["summary"]["open"],1)
+        self.assertEqual(response.context["summary"]["fully_counted"],2)
+        branch_take=next(item for item in children if item.location_id==branch.pk)
+        apply_stock_transaction(organization=self.org,actor=self.user,product_id=self.product.pk,kind="receive",changes=[(branch,Decimal("1"))],reason="Late branch receipt",idempotency_key=uuid.uuid4())
+        fresh=restart_stocktake(organization=self.org,actor=self.user,stocktake_id=branch_take.pk)
+        self.assertEqual(fresh.cycle_id,cycle.pk)
+        response=self.client.get(reverse("stocktake_cycle_detail",args=(cycle.pk,)))
+        self.assertEqual(len(response.context["stocktakes"]),2)
+        self.assertIn(fresh.pk,[item.pk for item in response.context["stocktakes"]])
+        self.assertNotIn(branch_take.pk,[item.pk for item in response.context["stocktakes"]])
+        self.assertEqual(response.context["summary"]["fully_counted"],1)
+        cancel_stocktake(organization=self.org,actor=self.user,stocktake_id=fresh.pk)
+        response=self.client.get(reverse("stocktake_cycle_detail",args=(cycle.pk,)))
+        self.assertContains(response,"Start replacement count")
+        response=self.client.post(reverse("stocktake_cycle_replace",args=(fresh.pk,)))
+        self.assertRedirects(response,reverse("stocktake_cycle_detail",args=(cycle.pk,)))
+        latest=cycle.stocktakes.filter(location=branch).order_by("-created_at","-pk").first()
+        self.assertNotEqual(latest.pk,fresh.pk)
+        self.assertEqual(latest.status,Stocktake.Status.OPEN)
+        self.assertEqual(latest.lines.get(product=self.product).expected_quantity,Decimal("5.000"))
+        foreign=Organization.objects.create(name="Other cycle tenant")
+        self.assertEqual(self.client.get(reverse("stocktake_cycle_detail",args=(StocktakeCycle.objects.create(organization=foreign,name="Foreign cycle",created_by=self.user).pk,))).status_code,404)
+
+    def test_multi_location_cycle_rejects_single_location_and_foreign_locations_atomically(self):
+        from .stocktakes import StockError as StocktakeError
+        with self.assertRaisesMessage(StocktakeError,"between 2 and 20"):
+            create_stocktake_cycle(organization=self.org,actor=self.user,name="One site",location_ids=[self.location.pk])
+        other=Organization.objects.create(name="Foreign cycle location")
+        foreign=StockLocation.objects.create(organization=other,name="Private",code="PRIVATE")
+        with self.assertRaisesMessage(StocktakeError,"active locations"):
+            create_stocktake_cycle(organization=self.org,actor=self.user,name="Invalid selection",location_ids=[self.location.pk,foreign.pk])
+        self.assertFalse(StocktakeCycle.objects.filter(organization=self.org).exists())
+
+    def test_cycle_csv_export_streams_latest_tenant_scoped_counts_formula_safe(self):
+        branch=StockLocation.objects.create(organization=self.org,name="@branch",code="BRANCH")
+        Product.objects.filter(pk=self.product.pk).update(name="=2+2")
+        cycle,children=create_stocktake_cycle(organization=self.org,actor=self.user,
+            name="Count export",location_ids=[self.location.pk,branch.pk])
+        line=children[0].lines.get(product=self.product)
+        record_stocktake_count(organization=self.org,actor=self.user,line_id=line.pk,raw_quantity=Decimal("8"))
+        foreign=Organization.objects.create(name="Foreign line product")
+        foreign_user=User.objects.create_user(username="foreign-line-owner",password="test-pass-12345")
+        Membership.objects.create(user=foreign_user,organization=foreign,role=Membership.Role.OWNER)
+        foreign_category=Category.objects.create(organization=foreign,name="Private",code_prefix="PRV")
+        foreign_product=create_product(organization=foreign,actor=foreign_user,category=foreign_category,name="PRIVATE-PRODUCT-SECRET")
+        StocktakeLine.objects.create(stocktake=children[0],product=foreign_product,expected_quantity=Decimal("99"))
+        foreign_location=StockLocation.objects.create(organization=foreign,name="PRIVATE-LOCATION-SECRET",code="PRIV")
+        malformed=Stocktake.objects.create(organization=self.org,cycle=cycle,location=foreign_location,created_by=self.user)
+        StocktakeLine.objects.create(stocktake=malformed,product=self.product,expected_quantity=Decimal("10"))
+        apply_stock_transaction(organization=self.org,actor=self.user,product_id=self.product.pk,kind="receive",
+            changes=[(self.location,Decimal("1"))],reason="Movement after count",idempotency_key=uuid.uuid4())
+        self.client.force_login(self.user)
+
+        response=self.client.get(reverse("stocktake_cycle_export",args=(cycle.pk,)))
+        content=b"".join(response.streaming_content).decode("utf-8")
+        rows=list(csv.reader(io.StringIO(content)))
+
+        self.assertEqual(response.status_code,200)
+        self.assertEqual(response["Cache-Control"],"private, no-store")
+        self.assertEqual(response["X-Content-Type-Options"],"nosniff")
+        self.assertIn("attachment",response["Content-Disposition"])
+        self.assertEqual(rows[0][-4:], ["expected_quantity","counted_quantity","variance","stale_open_attempt"])
+        exported=next(row for row in rows[1:] if row[6]==self.product.primary_code and row[2]=="MAIN")
+        self.assertEqual(exported[3],"Main")
+        self.assertEqual(exported[8],"each")
+        self.assertEqual(exported[9],"10.000")
+        self.assertEqual(exported[10],"8.000")
+        self.assertEqual(exported[11],"-2.000")
+        self.assertEqual(exported[12],"true")
+        branch_row=next(row for row in rows[1:] if row[3]=="'@branch")
+        self.assertEqual(branch_row[7],"'=2+2")
+        self.assertEqual(branch_row[12],"false")
+        self.assertNotIn("PRIVATE-PRODUCT-SECRET",content)
+        self.assertNotIn("PRIVATE-LOCATION-SECRET",content)
+
+        foreign_cycle=StocktakeCycle.objects.create(organization=foreign,name="Private cycle",created_by=foreign_user)
+        self.assertEqual(self.client.get(reverse("stocktake_cycle_export",args=(foreign_cycle.pk,))).status_code,404)
+
     def test_stocktake_worksheet_export_and_csv_import_save_partial_counts_without_posting(self):
         stocktake=create_stocktake(organization=self.org,actor=self.user,location_id=self.location.pk)
         self.client.force_login(self.user)
@@ -432,6 +642,24 @@ class StocktakeTests(TestCase):
         self.assertRedirects(response,reverse("stocktake_detail",args=(stocktake.pk,)))
         self.assertEqual(stocktake.lines.get(product=self.product).counted_quantity,Decimal("8.500"))
         self.assertEqual(StockMovement.objects.filter(organization=self.org).count(),1)
+
+    def test_stocktake_worksheet_import_supports_more_than_500_products_with_a_bounded_limit(self):
+        products=Product.objects.bulk_create([
+            Product(organization=self.org,category=self.product.category,name=f"Bulk item {index:04d}",created_by=self.user)
+            for index in range(501)
+        ])
+        ProductCode.objects.bulk_create([
+            ProductCode(organization=self.org,product=product,code=f"BULK{index:04d}",is_primary=True,source="test")
+            for index,product in enumerate(products)
+        ])
+        stocktake=create_stocktake(organization=self.org,actor=self.user,location_id=self.location.pk)
+        rows=[(str(stocktake.pk),f"BULK{index:04d}",product.name,"each","0.000","","1") for index,product in enumerate(products)]
+        record_stocktake_csv_counts(organization=self.org,actor=self.user,stocktake_id=stocktake.pk,content=self.worksheet(stocktake,*rows))
+        self.assertEqual(stocktake.lines.filter(counted_quantity=Decimal("1.000")).count(),501)
+        too_many=rows*10+[rows[0]]
+        with self.assertRaisesMessage(StockError,"at most 5000 counted rows"):
+            record_stocktake_csv_counts(organization=self.org,actor=self.user,stocktake_id=stocktake.pk,content=self.worksheet(stocktake,*too_many))
+        self.assertEqual(stocktake.lines.filter(counted_quantity=Decimal("1.000")).count(),501)
 
     def test_stocktake_worksheet_export_neutralizes_formula_text_and_is_tenant_scoped(self):
         product=create_product(organization=self.org,actor=self.user,category=self.product.category,name="=1+1",existing_code="FORMULA1")
@@ -688,6 +916,156 @@ class InventoryConcurrencyTests(TransactionTestCase):
         self.location = StockLocation.objects.create(organization=self.organization, name="Main", code="MAIN")
         apply_stock_transaction(organization=self.organization, actor=self.user, product_id=self.product.pk, kind="receive", changes=[(self.location, Decimal("5"))], reason="Opening", idempotency_key=uuid.uuid4())
 
+    def _wait_for_lock_wait(self, backend_pid, timeout=8):
+        deadline=monotonic()+timeout
+        while monotonic()<deadline:
+            with connections["default"].cursor() as cursor:
+                cursor.execute("SELECT wait_event_type FROM pg_stat_activity WHERE pid=%s",[backend_pid])
+                row=cursor.fetchone()
+            if row and row[0]=="Lock":
+                return True
+            sleep(0.01)
+        return False
+
+    def _start_unit_edit(self, product, started, connection_ready, backend_pid, errors):
+        started.set()
+        try:
+            connection=connections["default"]
+            connection.ensure_connection()
+            backend_pid.append(connection.connection.info.backend_pid)
+            connection_ready.set()
+            update_product(organization=self.organization,actor=self.user,product=Product.objects.get(pk=product.pk),
+                category=product.category,name=product.name,unit="box")
+            return "changed"
+        except ValueError as error:
+            return "rejected" if "quantity history" in str(error) else "error"
+        except BaseException as error:
+            errors.append(repr(error))
+            raise
+        finally:
+            connection_ready.set()
+            connections.close_all()
+
+    def test_first_stock_write_serializes_before_unit_history_check(self):
+        from inventory.models import StockMovement
+        product=create_product(organization=self.organization,actor=self.user,category=self.product.category,name="First receipt unit")
+        movement_waiting=Event(); allow_movement=Event(); edit_started=Event(); edit_ready=Event(); edit_pid=[]; edit_errors=[]
+        original_create=StockMovement.objects.create
+        def pause_movement(*args,**kwargs):
+            movement_waiting.set()
+            if not allow_movement.wait(8):
+                raise TimeoutError("Test did not release the paused stock movement.")
+            return original_create(*args,**kwargs)
+        def receive_first_stock():
+            try:
+                with patch("inventory.services.StockMovement.objects.create",side_effect=pause_movement):
+                    apply_stock_transaction(organization=self.organization,actor=self.user,product_id=product.pk,kind="receive",
+                        changes=[(self.location,Decimal("2"))],reason="First receipt",idempotency_key=uuid.uuid4())
+                return True
+            finally:
+                connections.close_all()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            writer=pool.submit(receive_first_stock)
+            self.assertTrue(movement_waiting.wait(15))
+            editor=pool.submit(self._start_unit_edit,product,edit_started,edit_ready,edit_pid,edit_errors)
+            self.assertTrue(edit_started.wait(15))
+            try:
+                self.assertTrue(edit_ready.wait(15),str(edit_errors))
+                self.assertTrue(self._wait_for_lock_wait(edit_pid[0]),"Unit edit did not wait for the product row held by the first stock write.")
+            finally:
+                allow_movement.set()
+            self.assertTrue(writer.result(timeout=10))
+            self.assertEqual(editor.result(timeout=10),"rejected")
+        self.assertEqual(Product.objects.get(pk=product.pk).unit,"each")
+
+    def test_first_reorder_rule_write_serializes_before_unit_history_check(self):
+        from .models import ReorderRule
+        product=create_product(organization=self.organization,actor=self.user,category=self.product.category,name="First rule unit")
+        rule_waiting=Event(); allow_rule=Event(); edit_started=Event(); edit_ready=Event(); edit_pid=[]; edit_errors=[]
+        original_lock=lock_products_for_quantity_history
+        def pause_after_product_lock(**kwargs):
+            result=original_lock(**kwargs)
+            rule_waiting.set()
+            if not allow_rule.wait(8):
+                raise TimeoutError("Test did not release the paused reorder rule.")
+            return result
+        def create_first_rule():
+            try:
+                with patch("catalog.services.lock_products_for_quantity_history",side_effect=pause_after_product_lock):
+                    return ReorderRule.objects.create(organization=self.organization,product=product,location=self.location,
+                        reorder_point=1,target_level=3)
+            finally:
+                connections.close_all()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            writer=pool.submit(create_first_rule)
+            self.assertTrue(rule_waiting.wait(15))
+            editor=pool.submit(self._start_unit_edit,product,edit_started,edit_ready,edit_pid,edit_errors)
+            self.assertTrue(edit_started.wait(15))
+            try:
+                self.assertTrue(edit_ready.wait(15),str(edit_errors))
+                self.assertTrue(self._wait_for_lock_wait(edit_pid[0]),"Unit edit did not wait for the product row held by the first reorder rule write.")
+            finally:
+                allow_rule.set()
+            writer.result(timeout=10)
+            self.assertEqual(editor.result(timeout=10),"rejected")
+        self.assertEqual(Product.objects.get(pk=product.pk).unit,"each")
+
+    def test_cycle_replacement_does_not_deadlock_with_restart_child_insert(self):
+        from .stocktakes import create_stocktake_cycle, restart_stocktake, replace_cancelled_cycle_location
+        cycle,children=create_stocktake_cycle(organization=self.organization,actor=self.user,name="Restart/replacement race",location_ids=[
+            self.location.pk,StockLocation.objects.create(organization=self.organization,name="Branch",code="BRANCH").pk,
+        ])
+        cancelled=restart_stocktake(organization=self.organization,actor=self.user,stocktake_id=children[0].pk)
+        # The first child is now cancelled and the returned child is open.
+        current=Stocktake.objects.get(pk=cancelled.pk)
+        creation_waiting=Event(); allow_creation=Event(); replacement_started=Event(); replacement_ready=Event(); replacement_pid=[]; replacement_errors=[]
+        original_create=Stocktake.objects.create
+        def pause_child_insert(*args,**kwargs):
+            creation_waiting.set()
+            if not allow_creation.wait(8):
+                raise TimeoutError("Test did not release the paused stocktake child insert.")
+            return original_create(*args,**kwargs)
+        def restart_current():
+            try:
+                with patch("inventory.stocktakes.Stocktake.objects.create",side_effect=pause_child_insert):
+                    return restart_stocktake(organization=self.organization,actor=self.user,stocktake_id=current.pk).pk
+            finally:
+                connections.close_all()
+        def replace_old_attempt():
+            replacement_started.set()
+            try:
+                connection=connections["default"]
+                connection.ensure_connection()
+                replacement_pid.append(connection.connection.info.backend_pid)
+                replacement_ready.set()
+                replace_cancelled_cycle_location(organization=self.organization,actor=self.user,stocktake_id=children[0].pk)
+                return "unexpectedly replaced"
+            except StockError:
+                return "rejected"
+            except BaseException as error:
+                replacement_errors.append(repr(error))
+                raise
+            finally:
+                replacement_ready.set()
+                connections.close_all()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            restarting=pool.submit(restart_current)
+            self.assertTrue(creation_waiting.wait(15))
+            replacing=pool.submit(replace_old_attempt)
+            self.assertTrue(replacement_started.wait(15))
+            try:
+                self.assertTrue(replacement_ready.wait(15),str(replacement_errors))
+                self.assertTrue(self._wait_for_lock_wait(replacement_pid[0]),"Replacement did not wait for the active child row.")
+            finally:
+                allow_creation.set()
+            restarting.result(timeout=10)
+            self.assertEqual(replacing.result(timeout=10),"rejected")
+        attempts=Stocktake.objects.filter(cycle=cycle,location=children[0].location)
+        self.assertEqual(attempts.count(),3)
+        latest=attempts.order_by("-created_at","-pk").first()
+        self.assertEqual(latest.status,Stocktake.Status.OPEN)
+        self.assertEqual(attempts.filter(status=Stocktake.Status.OPEN).count(),1)
+
     def test_concurrent_issues_cannot_oversell(self):
         barrier = Barrier(2)
         def issue():
@@ -704,6 +1082,87 @@ class InventoryConcurrencyTests(TransactionTestCase):
         self.assertEqual(results.count(True), 1)
         self.assertEqual(StockBalance.objects.get(product=self.product, location=self.location).on_hand, Decimal("1.000"))
         self.assertEqual(sum(StockMovement.objects.filter(product=self.product).values_list("quantity_delta", flat=True)), Decimal("1.000"))
+
+    def test_multi_location_cycle_and_transfer_capture_one_consistent_balance_boundary(self):
+        from .stocktakes import create_stocktake_cycle
+        branch=StockLocation.objects.create(organization=self.organization,name="Branch",code="BRANCH")
+        barrier=Barrier(2)
+        def start_cycle():
+            try:
+                barrier.wait(timeout=10)
+                cycle,_=create_stocktake_cycle(organization=self.organization,actor=self.user,name="Concurrent round",location_ids=[self.location.pk,branch.pk])
+                return cycle.pk
+            finally:
+                connections.close_all()
+        def transfer():
+            try:
+                barrier.wait(timeout=10)
+                apply_stock_transaction(organization=self.organization,actor=self.user,product_id=self.product.pk,kind="transfer",
+                    changes=[(self.location,Decimal("-2")),(branch,Decimal("2"))],reason="Transfer during cycle start",idempotency_key=uuid.uuid4())
+            finally:
+                connections.close_all()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            cycle_future=pool.submit(start_cycle)
+            transfer_future=pool.submit(transfer)
+            cycle_id=cycle_future.result()
+            transfer_future.result()
+        takes=Stocktake.objects.filter(cycle_id=cycle_id).select_related("location")
+        captured={take.location_id:take.lines.get(product=self.product).expected_quantity for take in takes}
+        self.assertIn(captured,(
+            {self.location.pk:Decimal("5.000"),branch.pk:Decimal("0.000")},
+            {self.location.pk:Decimal("3.000"),branch.pk:Decimal("2.000")},
+        ))
+
+    def test_cycle_snapshot_and_stock_writer_serialize_before_balance_capture(self):
+        from .stocktakes import create_stocktake_cycle
+        branch=StockLocation.objects.create(organization=self.organization,name="Snapshot branch",code="SNAPBR")
+        product_locked=Event(); allow_snapshot=Event(); writer_started=Event(); writer_ready=Event(); writer_pid=[]; errors=[]
+        original_lock=lock_products_for_quantity_history
+        def pause_after_snapshot_product_locks(**kwargs):
+            result=original_lock(**kwargs)
+            product_locked.set()
+            if not allow_snapshot.wait(8):
+                raise TimeoutError("Test did not release the paused stocktake snapshot.")
+            return result
+        def capture_cycle():
+            try:
+                with patch("inventory.stocktakes.lock_products_for_quantity_history",side_effect=pause_after_snapshot_product_locks):
+                    cycle,_=create_stocktake_cycle(organization=self.organization,actor=self.user,name="Snapshot/write boundary",
+                        location_ids=[self.location.pk,branch.pk])
+                    return cycle.pk
+            finally:
+                connections.close_all()
+        def receive_during_snapshot():
+            writer_started.set()
+            try:
+                connection=connections["default"]
+                connection.ensure_connection()
+                writer_pid.append(connection.connection.info.backend_pid)
+                writer_ready.set()
+                apply_stock_transaction(organization=self.organization,actor=self.user,product_id=self.product.pk,kind="receive",
+                    changes=[(self.location,Decimal("2"))],reason="Receipt concurrent with cycle",idempotency_key=uuid.uuid4())
+                return True
+            except BaseException as error:
+                errors.append(repr(error))
+                raise
+            finally:
+                writer_ready.set()
+                connections.close_all()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            cycle_future=pool.submit(capture_cycle)
+            self.assertTrue(product_locked.wait(15))
+            writer_future=pool.submit(receive_during_snapshot)
+            self.assertTrue(writer_started.wait(15))
+            try:
+                self.assertTrue(writer_ready.wait(15),str(errors))
+                self.assertTrue(self._wait_for_lock_wait(writer_pid[0]),"Stock writer did not wait for the product lock held by cycle capture.")
+            finally:
+                allow_snapshot.set()
+            cycle_id=cycle_future.result(timeout=15)
+            self.assertTrue(writer_future.result(timeout=15))
+        captured=Stocktake.objects.filter(cycle_id=cycle_id).get(location=self.location).lines.get(product=self.product).expected_quantity
+        self.assertEqual(captured,Decimal("5.000"))
+        self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,Decimal("7.000"))
 
     def test_concurrent_replay_of_one_request_key_creates_one_receipt(self):
         key = uuid.uuid4()

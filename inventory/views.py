@@ -1,17 +1,21 @@
 from decimal import Decimal
+from datetime import timedelta
 import csv
+from itertools import islice
 from django.contrib import messages
 from django.core.paginator import Paginator
 from django.db import IntegrityError
-from django.db.models import Max
+from django.db.models import Max, Count, Q, OuterRef, Subquery, Sum, DecimalField, Value, F
+from django.db.models.functions import Coalesce
 from django.http import HttpResponse, JsonResponse, StreamingHttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils.text import get_valid_filename
+from django.utils import timezone
 from django.views.decorators.http import require_GET, require_http_methods, require_POST
 from accounts.services import STOCK_ROLES, membership_required
 from catalog.models import Product, ProductCode, StockLocation
-from .forms import StockTransactionForm
-from .models import StockBalance, StockMovement, Stocktake, StockTransaction
+from .forms import StockTransactionForm, StocktakeCycleStartForm
+from .models import StockBalance, StockMovement, Stocktake, StocktakeCycle, StockTransaction
 from .services import StockError, apply_stock_transaction, set_stock_count, stock_availability_queryset
 
 @membership_required()
@@ -26,6 +30,72 @@ def movement_list(request):
         "balances_previous_url": _page_url(request, balances, "balances_page", "previous"),
         "balances_next_url": _page_url(request, balances, "balances_page", "next"),
     })
+
+def _stock_insight_queryset(organization,since):
+    from .models import ReorderRule
+    quantity_field=DecimalField(max_digits=18,decimal_places=3)
+    issues=StockMovement.objects.filter(
+        organization=organization,product__organization=organization,
+        location__organization=organization,kind=StockMovement.Kind.ISSUE,
+        created_at__gte=since,product_id=OuterRef("product_id"),location_id=OuterRef("location_id"),
+    ).order_by().values("product_id","location_id").annotate(total=Sum(-F("quantity_delta"))).values("total")[:1]
+    rule_point=ReorderRule.objects.filter(organization=organization,product_id=OuterRef("product_id"),
+        location_id=OuterRef("location_id"),is_enabled=True).values("reorder_point")[:1]
+    return StockBalance.objects.filter(organization=organization,product__organization=organization,
+        location__organization=organization,product__is_archived=False,location__is_active=True).select_related(
+        "product","location").annotate(
+            issued_quantity=Coalesce(Subquery(issues,output_field=quantity_field),Value(Decimal("0.000"),output_field=quantity_field)),
+            reorder_point=Subquery(rule_point,output_field=quantity_field),
+        ).order_by("-issued_quantity","product__name","location__name","pk")
+
+def _stock_insight_state(row):
+    row.issued_quantity=Decimal(row.issued_quantity).quantize(Decimal("0.001"))
+    row.average_daily_issue=row.issued_quantity/Decimal(30)
+    row.reorder_state=("Below reorder point" if row.reorder_point is not None and row.on_hand<=row.reorder_point else
+        "Above reorder point" if row.reorder_point is not None else "No reorder rule")
+    return row
+
+@membership_required()
+@require_GET
+def stock_insights(request):
+    """Show recorded issue quantities beside current on-hand and reorder state."""
+    organization=request.membership.organization
+    days=30
+    since=timezone.now()-timedelta(days=days)
+    rows=_stock_insight_queryset(organization,since)
+    page=Paginator(rows,50).get_page(request.GET.get("page"))
+    for row in page.object_list:
+        _stock_insight_state(row)
+    return render(request,"inventory/stock_insights.html",{
+        "balances":page,"days":days,
+        "previous_url":_page_url(request,page,"page","previous"),
+        "next_url":_page_url(request,page,"page","next"),
+    })
+
+@membership_required()
+@require_GET
+def stock_insights_export(request):
+    """Stream the same 30-day historical insight rows shown by the page."""
+    organization=request.membership.organization
+    since=timezone.now()-timedelta(days=30)
+    rows=_stock_insight_queryset(organization,since).iterator(chunk_size=500)
+    writer=csv.writer(_CsvEcho())
+    def output():
+        yield writer.writerow(("Report period","Last 30 days","Historical recorded issue activity only; this is not a demand forecast."))
+        yield writer.writerow(())
+        yield writer.writerow(("product_code","product_name","unit","location_code","location_name","on_hand",
+            "issued_quantity_last_30_days","average_issue_quantity_per_day","enabled_reorder_point","reorder_state"))
+        for balance in rows:
+            _stock_insight_state(balance)
+            values=(balance.product.primary_code,balance.product.name,balance.product.unit,balance.location.code,
+                balance.location.name,balance.on_hand,balance.issued_quantity,balance.average_daily_issue,
+                balance.reorder_point if balance.reorder_point is not None else "",balance.reorder_state)
+            yield writer.writerow([_movement_csv_value(value) for value in values])
+    response=StreamingHttpResponse(output(),content_type="text/csv; charset=utf-8")
+    response["Content-Disposition"]=f'attachment; filename="{get_valid_filename(organization.slug)}-stock-insights-30d.csv"'
+    response["X-Content-Type-Options"]="nosniff"
+    response["Cache-Control"]="private, no-store"
+    return response
 
 class _CsvEcho:
     def write(self,value):
@@ -99,7 +169,7 @@ def transaction_create(request):
                 try:
                     record,created=set_stock_count(organization=organization,actor=request.user,
                         product_id=data["product"].pk,location_id=location.pk,counted_quantity=quantity,
-                        expected_on_hand=current,reason=data["reason"],idempotency_key=data["idempotency_key"])
+                        expected_on_hand=current,reason=data["reason"],idempotency_key=data["idempotency_key"],expected_unit=data["expected_unit"])
                 except (StockError,IntegrityError) as error:
                     form.add_error(None,str(error))
                 else:
@@ -114,7 +184,7 @@ def transaction_create(request):
         else:
             changes = [(data["source_location"], -abs(quantity)), (data["destination_location"], abs(quantity))]
         try:
-            record, created = apply_stock_transaction(organization=organization, actor=request.user, product_id=data["product"].pk, kind=data["kind"], changes=changes, reason=data["reason"], idempotency_key=data["idempotency_key"])
+            record, created = apply_stock_transaction(organization=organization, actor=request.user, product_id=data["product"].pk, kind=data["kind"], changes=changes, reason=data["reason"], idempotency_key=data["idempotency_key"], expected_unit=data["expected_unit"])
         except (StockError, IntegrityError) as error:
             form.add_error(None, str(error))
         else:
@@ -160,14 +230,30 @@ def transaction_availability(request):
 @membership_required()
 def reorder_list(request):
     from django.core import signing
+    from commerce.models import ProductSupplierPreference, PurchaseOrderLine
     from .models import ReorderRule
     from .alerts import reconcile_reorder_alerts
     organization = request.membership.organization
     rules = ReorderRule.objects.filter(organization=organization).select_related("product", "location")
     alerts, recommendations = reconcile_reorder_alerts(organization)
     alerts_by_rule = {alert.rule_id: alert for alert in alerts}
+    preferred_product_ids=set(ProductSupplierPreference.objects.filter(
+        product__organization=organization,
+        supplier__organization=organization,
+        supplier__kind="supplier",
+        supplier__is_archived=False,
+    ).values_list("product_id",flat=True))
+    drafted_rule_ids=set(PurchaseOrderLine.objects.filter(
+        order__organization=organization,order__status="draft",
+        reorder_rule__organization=organization,reorder_rule__isnull=False,
+    ).values_list("reorder_rule_id",flat=True))
+    auto_prepare_count=0
     for item in recommendations:
         item["alert"] = alerts_by_rule.get(item["rule"].pk)
+        item["has_preferred_supplier"]=item["rule"].product_id in preferred_product_ids
+        item["draft_exists"]=item["rule"].pk in drafted_rule_ids
+        if item["has_preferred_supplier"] and not item["draft_exists"]:
+            auto_prepare_count+=1
         item["suggestion_token"] = signing.dumps({
             "organization": organization.pk,
             "rule": item["rule"].pk,
@@ -181,6 +267,7 @@ def reorder_list(request):
         "recommendations": recommendations,
         "can_manage_rules": request.membership.role in ("owner", "admin", "manager"),
         "can_ack_alerts": request.membership.role in STOCK_ROLES,
+        "auto_prepare_count": auto_prepare_count,
         "alerts": alerts,
     })
 
@@ -207,9 +294,18 @@ def reorder_rule_create(request):
     form = ReorderRuleForm(request.POST or None, organization=organization)
     if request.method == "POST" and form.is_valid():
         try:
-            form.save()
-        except IntegrityError:
-            form.add_error(None, "A reorder rule already exists for this product and location. Edit the existing rule instead.")
+            from catalog.services import lock_products_for_quantity_history
+            from django.db import transaction
+            with transaction.atomic():
+                product=lock_products_for_quantity_history(organization=organization,product_ids=(form.cleaned_data["product"].pk,))[form.cleaned_data["product"].pk]
+                if product.unit != form.cleaned_data["expected_unit"]:
+                    raise StockError("This form is out of date because the product's unit changed. Refresh the form and reselect the product before saving.")
+                form.save()
+        except (IntegrityError, StockError) as error:
+            if isinstance(error, IntegrityError):
+                form.add_error(None, "A reorder rule already exists for this product and location. Edit the existing rule instead.")
+            else:
+                form.add_error(None, str(error))
         else:
             messages.success(request, "Reorder rule saved. Suggestions update from current stock and approved purchase orders.")
             return redirect("reorder_list")
@@ -235,9 +331,9 @@ def reorder_rule_edit(request, rule_id):
 
 @membership_required()
 def stocktake_list(request):
-    from .models import Stocktake
     rows = Stocktake.objects.filter(organization=request.membership.organization).select_related("location", "created_by")[:100]
-    return render(request, "inventory/stocktake_list.html", {"stocktakes": rows, "can_manage": request.membership.role in ("owner", "admin", "manager")})
+    cycles=StocktakeCycle.objects.filter(organization=request.membership.organization).select_related("created_by")[:50]
+    return render(request, "inventory/stocktake_list.html", {"stocktakes": rows,"cycles":cycles, "can_manage": request.membership.role in ("owner", "admin", "manager")})
 
 @membership_required(STOCK_ROLES)
 @require_http_methods(["GET", "POST"])
@@ -256,6 +352,105 @@ def stocktake_create(request):
             return redirect("stocktake_detail", stocktake_id=stocktake.pk)
     return render(request, "inventory/stocktake_start.html", {"form": form})
 
+@membership_required(STOCK_ROLES)
+@require_http_methods(["GET","POST"])
+def stocktake_cycle_create(request):
+    from .stocktakes import StockError, create_stocktake_cycle
+    form=StocktakeCycleStartForm(request.POST or None,organization=request.membership.organization)
+    if request.method=="POST" and form.is_valid():
+        try:
+            cycle,_=create_stocktake_cycle(
+                organization=request.membership.organization,actor=request.user,name=form.cleaned_data["name"],
+                location_ids=[location.pk for location in form.cleaned_data["locations"]],
+            )
+        except StockError as error: form.add_error(None,str(error))
+        else:
+            messages.success(request,"Multi-location stocktake cycle started. Count and post each location independently.")
+            return redirect("stocktake_cycle_detail",cycle_id=cycle.pk)
+    return render(request,"inventory/stocktake_cycle_start.html",{"form":form})
+
+@membership_required()
+@require_GET
+def stocktake_cycle_detail(request,cycle_id):
+    cycle=get_object_or_404(StocktakeCycle.objects.filter(organization=request.membership.organization).select_related("created_by"),pk=cycle_id)
+    latest_attempt=Stocktake.objects.filter(cycle=cycle,location_id=OuterRef("location_id")).order_by("-created_at","-pk").values("pk")[:1]
+    children=list(cycle.stocktakes.filter(pk=Subquery(latest_attempt)).select_related("location").annotate(
+        line_count=Count("lines",distinct=True),
+        counted_count=Count("lines",filter=Q(lines__counted_quantity__isnull=False),distinct=True),
+    ).order_by("location__name","pk"))
+    summary={
+        "locations":len(children),
+        "open":sum(item.status==Stocktake.Status.OPEN for item in children),
+        "posted":sum(item.status==Stocktake.Status.POSTED for item in children),
+        "cancelled":sum(item.status==Stocktake.Status.CANCELLED for item in children),
+        "fully_counted":sum(item.line_count>0 and item.counted_count==item.line_count for item in children),
+    }
+    return render(request,"inventory/stocktake_cycle_detail.html",{"cycle":cycle,"stocktakes":children,"summary":summary,"can_count":request.membership.role in ("owner","admin","manager","staff")})
+
+@membership_required()
+@require_GET
+def stocktake_cycle_export(request,cycle_id):
+    """Stream the latest attempt per location for offline cycle reconciliation."""
+    from .models import StocktakeLine
+    organization=request.membership.organization
+    cycle=get_object_or_404(StocktakeCycle.objects.filter(organization=organization),pk=cycle_id)
+    latest_attempt=Stocktake.objects.filter(
+        cycle=cycle,location_id=OuterRef("stocktake__location_id"),
+    ).order_by("-created_at","-pk").values("pk")[:1]
+    lines=StocktakeLine.objects.filter(
+        stocktake__organization=organization,stocktake__cycle=cycle,
+        stocktake__location__organization=organization,product__organization=organization,
+        stocktake_id=Subquery(latest_attempt),
+    ).select_related("product","stocktake__location").prefetch_related("product__codes").order_by(
+        "stocktake__location__name","product__name","product_id","pk",
+    ).iterator(chunk_size=500)
+    writer=csv.writer(_CsvEcho())
+    def rows():
+        yield writer.writerow(("cycle_id","cycle_name","location_code","location_name","stocktake_id",
+            "stocktake_status","product_code","product_name","unit","expected_quantity","counted_quantity","variance","stale_open_attempt"))
+        while True:
+            batch=list(islice(lines,500))
+            if not batch:
+                break
+            product_ids={line.product_id for line in batch}
+            location_ids={line.stocktake.location_id for line in batch}
+            balance_by_pair={(product_id,location_id):on_hand for product_id,location_id,on_hand in StockBalance.objects.filter(
+                organization=organization,product_id__in=product_ids,location_id__in=location_ids,
+            ).values_list("product_id","location_id","on_hand")}
+            latest_movement_by_pair={(row["product_id"],row["location_id"]):row["latest_id"] for row in StockMovement.objects.filter(
+                organization=organization,product_id__in=product_ids,location_id__in=location_ids,
+            ).values("product_id","location_id").annotate(latest_id=Max("pk"))}
+            for line in batch:
+                variance=(line.counted_quantity-line.expected_quantity) if line.counted_quantity is not None else ""
+                stale=bool(line.stocktake.status==Stocktake.Status.OPEN and (
+                    line.product.is_archived
+                    or latest_movement_by_pair.get((line.product_id,line.stocktake.location_id),0)>line.movement_watermark
+                    or balance_by_pair.get((line.product_id,line.stocktake.location_id),Decimal("0.000"))!=line.expected_quantity
+                ))
+                values=(cycle.pk,cycle.name,line.stocktake.location.code,line.stocktake.location.name,
+                    line.stocktake_id,line.stocktake.status,line.product.primary_code,line.product.name,
+                    line.product.unit,line.expected_quantity,line.counted_quantity if line.counted_quantity is not None else "",variance,
+                    str(stale).lower() if line.stocktake.status==Stocktake.Status.OPEN else "")
+                yield writer.writerow([_movement_csv_value(value) for value in values])
+    response=StreamingHttpResponse(rows(),content_type="text/csv; charset=utf-8")
+    filename=get_valid_filename(cycle.name)[:80] or f"stocktake-cycle-{cycle.pk}"
+    response["Content-Disposition"]=f'attachment; filename="stocktake-cycle-{cycle.pk}-{filename}.csv"'
+    response["Cache-Control"]="private, no-store"
+    response["X-Content-Type-Options"]="nosniff"
+    return response
+
+@membership_required(STOCK_ROLES)
+@require_POST
+def stocktake_cycle_replace(request,stocktake_id):
+    from .stocktakes import StockError, replace_cancelled_cycle_location
+    try:
+        replacement=replace_cancelled_cycle_location(organization=request.membership.organization,actor=request.user,stocktake_id=stocktake_id)
+    except StockError as error:
+        messages.error(request,str(error))
+        return redirect("stocktake_list")
+    messages.success(request,"A replacement count was started. The cancelled attempt remains in history.")
+    return redirect("stocktake_cycle_detail",cycle_id=replacement.cycle_id)
+
 @membership_required()
 @require_http_methods(["GET", "POST"])
 def stocktake_detail(request, stocktake_id):
@@ -263,7 +458,7 @@ def stocktake_detail(request, stocktake_id):
     from .stocktakes import StockError, record_stocktake_count, record_stocktake_counts, post_stocktake, cancel_stocktake, restart_stocktake
     organization = request.membership.organization
     focus_line_id = None
-    stocktake = get_object_or_404(Stocktake.objects.select_related("location"), organization=organization, pk=stocktake_id)
+    stocktake = get_object_or_404(Stocktake.objects.select_related("location","cycle"), organization=organization, pk=stocktake_id)
     if request.method == "POST":
         action = request.POST.get("action")
         if action == "save_counts":
@@ -372,6 +567,7 @@ def stocktake_detail(request, stocktake_id):
         line.variance = line.counted_quantity - line.expected_quantity if line.counted_quantity is not None else None
     return render(request, "inventory/stocktake_detail.html", {
         "stocktake": stocktake,
+        "cycle":stocktake.cycle,
         "lines": lines,
         "counted": counted,
         "can_count": request.membership.role in ("owner", "admin", "manager", "staff"),

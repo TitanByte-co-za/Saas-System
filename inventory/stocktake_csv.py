@@ -11,7 +11,9 @@ from .models import StockBalance, StockMovement, Stocktake, StocktakeLine
 from .services import StockError
 
 MAX_WORKSHEET_BYTES=5*1024*1024
-MAX_COUNT_ROWS=500
+# Keep worksheet processing inside the 5 MB upload bound while allowing normal
+# multi-thousand-item catalogues to finish a single offline stocktake pass.
+MAX_COUNT_ROWS=5000
 WORKSHEET_COLUMNS=("stocktake_id","stock_code","product_name","unit","expected_at_start","counted_at_export","physical_count")
 
 

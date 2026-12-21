@@ -1,0 +1,66 @@
+{% extends "base.html" %}
+{% block title %}{{ enquiry.subject }} · Enquiry · StockSystem{% endblock %}
+{% block content %}
+<header class="page-header"><div><p class="eyebrow">CUSTOMER ENQUIRY #{{ enquiry.pk }}</p><h1>{{ enquiry.subject }}</h1><p>{{ enquiry.get_status_display }} · {{ enquiry.get_priority_display }} · Received {{ enquiry.created_at|date:"j M Y, H:i" }}</p></div><a class="button secondary" href="{% url 'enquiry_list' %}">All enquiries</a></header>
+<div class="detail-grid">
+  <section class="panel">
+    <h2>Request</h2>
+    <p>{{ enquiry.details|linebreaksbr }}</p>
+    <h2>Customer and contact</h2>
+    {% if enquiry.customer %}<p><strong>Customer:</strong> <a href="{% url 'customer_edit' party_id=enquiry.customer.pk %}">{{ enquiry.customer.name }}</a></p>{% else %}<p><strong>Customer:</strong> Not linked yet</p>{% endif %}
+    {% if enquiry.contact_name %}<p><strong>Contact:</strong> {{ enquiry.contact_name }}</p>{% endif %}
+    {% if enquiry.contact_email %}<p><strong>Email:</strong> {{ enquiry.contact_email }}</p>{% endif %}
+    {% if enquiry.contact_phone %}<p><strong>Phone:</strong> {{ enquiry.contact_phone }}</p>{% endif %}
+    <p class="muted">Recorded by {{ enquiry.created_by.get_full_name|default:enquiry.created_by.username }} · Updated {{ enquiry.updated_at|date:"j M Y, H:i" }}</p>
+  </section>
+  <section class="panel">
+    <h2>Next step</h2>
+    {% if source_quote %}
+      <p>This enquiry has a linked quotation.</p>
+      <a class="button secondary" href="{% url 'quote_document' quote_id=source_quote.pk %}">Open quotation #{{ source_quote.pk }}</a>
+    {% elif enquiry.customer and enquiry.status != 'closed' and active_membership.role != 'read_only' %}
+      <p>Start a quotation for this customer. The enquiry will link to it after it is saved.</p>
+      <a class="button" href="{% url 'quote_create' %}?enquiry_id={{ enquiry.pk }}">Create quotation</a>
+    {% elif not enquiry.customer %}
+      <p>Link this enquiry to an existing customer below before starting a quotation.</p>
+    {% else %}
+      <p>Reopen this enquiry before creating a quotation.</p>
+    {% endif %}
+    {% if can_manage and enquiry.status == 'new' or can_manage and enquiry.status == 'in_progress' %}
+      {% if enquiry.customer and not enquiry.customer.is_archived and enquiry.customer.kind == 'customer' and enquiry.customer.email and enquiry.contact_email and enquiry.customer.email|lower|cut:' ' == enquiry.contact_email|lower|cut:' ' %}
+        <p>Prepare a response for the linked contact. Review and save it as a draft; it will not be sent automatically.</p>
+        <a class="button secondary" href="{% url 'communications_create' %}?sales_enquiry={{ enquiry.pk }}">Draft customer response</a>
+      {% endif %}
+    {% endif %}
+  </section>
+</div>
+{% if identified_products %}
+<section class="panel">
+  <h2>Exact product references found</h2>
+  <p>Matched only exact workspace or supplier item codes. Availability is a current estimate; TitanByte has not reserved stock or confirmed supplier supply.</p>
+  <div class="table-wrap"><table><thead><tr><th>Product</th><th>Matched reference</th><th>Requested quantity</th><th>Available now</th><th>Assessment</th>{% if can_manage and enquiry.customer and enquiry.status != 'closed' %}<th>Action</th>{% endif %}</tr></thead><tbody>
+    {% for match in identified_products %}
+    <tr>
+      <td><strong>{{ match.product.name }}</strong><br><span class="muted">{{ match.product.primary_code }} · {{ match.product.unit }}</span></td>
+      <td>{% for code, kind in match.codes %}<div>{{ code }} <span class="muted">({{ kind }})</span></div>{% endfor %}</td>
+      <td>{% if match.quantity_ambiguous %}Needs review: conflicting quantities{% elif match.requested_quantity is not None %}{{ match.requested_quantity }} {{ match.product.unit }}{% else %}Not stated clearly{% endif %}</td>
+      <td>{% if match.locations %}{% for stock in match.locations %}<div>{{ stock.location.name }}: {{ stock.available }} {{ match.product.unit }}</div>{% endfor %}<strong>Total {{ match.available_total }} {{ match.product.unit }}</strong>{% else %}No recorded balance{% endif %}</td>
+      <td>{% if match.shortage %}<span class="status warning">Shortage against total available stock</span>{% elif match.stock_spread_across_locations %}<span class="muted">Available across sites; transfer or split fulfilment may be needed</span>{% elif match.single_location_can_fulfill %}<span class="muted">One location appears sufficient; confirm picking site</span>{% else %}<span class="muted">Quantity needs confirmation</span>{% endif %}</td>
+      {% if can_manage and enquiry.customer and enquiry.status != 'closed' %}<td><a class="button secondary" href="{% url 'quote_create' %}?enquiry_id={{ enquiry.pk }}&amp;matched_product={{ match.product.pk }}">Prepare quote line</a></td>{% endif %}
+    </tr>
+    {% endfor %}
+  </tbody></table></div>
+</section>
+{% endif %}
+{% if can_manage %}
+<section class="panel form-panel narrow">
+  <h2>Manage enquiry</h2>
+  <form method="post" action="{% url 'enquiry_manage' enquiry_id=enquiry.pk %}">
+    {% csrf_token %}
+    {% if manage_form.non_field_errors %}<div class="form-errors" role="alert">{{ manage_form.non_field_errors }}</div>{% endif %}
+    {% for field in manage_form %}<div class="field"><label for="{{ field.id_for_label }}">{{ field.label }}</label>{{ field }}{{ field.errors }}</div>{% endfor %}
+    <button class="button" type="submit">Save changes</button>
+  </form>
+</section>
+{% endif %}
+{% endblock %}

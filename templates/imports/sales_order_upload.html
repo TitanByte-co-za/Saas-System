@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block title %}Migrate sales orders · TitanByte{% endblock %}
+{% block content %}
+<header class="page-header"><div><p class="eyebrow">DATA PORTABILITY</p><h1>Migrate unfulfilled sales orders</h1><p>Stage a reviewable import from a trusted StockSystem commercial sales-order CSV export.</p></div><a href="{% url 'import_upload' %}">Import &amp; export</a></header>
+<section class="panel narrow">
+  <p>Files are limited to 5 MB and 5,000 rows. Only source orders still marked open are accepted, and every line must show zero dispatched quantity plus complete dispatch history. Ambiguous legacy dispatch records are rejected.</p>
+  <p>Imported records are drafts. They do not reserve stock, change inventory, send messages, or create invoices. A manager must separately review each order and activate it after availability is checked. Saved price amounts retain no currency or tax meaning.</p>
+  <form method="post" enctype="multipart/form-data">{% csrf_token %}
+    {% for field in form %}<label for="{{ field.id_for_label }}">{{ field.label }}</label>{{ field }}{% if field.help_text %}<span class="helptext">{{ field.help_text }}</span>{% endif %}{% for error in field.errors %}<span class="form-error">{{ error }}</span>{% endfor %}{% endfor %}
+    <button class="button">Preview migration</button>
+  </form>
+</section>
+<section class="panel"><h2>Recent previews</h2>{% if batches %}<ul class="simple-list">{% for batch in batches %}<li><a href="{% url 'sales_order_import_detail' batch.pk %}">{{ batch.original_filename }}</a><span>{{ batch.get_status_display }} · {{ batch.documents|length }} order(s)</span></li>{% endfor %}</ul>{% else %}<p class="muted">No order migration previews exist in this workspace.</p>{% endif %}</section>
+{% endblock %}

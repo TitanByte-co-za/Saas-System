@@ -1,7 +1,8 @@
-{% extends "base.html" %}
+{% extends "base.html" %}{% load static %}
 {% block title %}{% if copy_source %}Repeat sales order{% else %}New sales order{% endif %} · TitanByte{% endblock %}
 {% block content %}
 <header class="page-header"><div><p class="eyebrow">Sales</p><h1>{% if copy_source %}Create a new order{% else %}New sales order{% endif %}</h1><p>Available stock is reserved when you save this order.</p></div></header>
 {% if copy_warning %}<section class="panel"><p>{{ copy_warning }}</p></section>{% endif %}
-<section class="panel form-panel"><form method="post">{% csrf_token %}{% if copy_source %}<input type="hidden" name="copy_from" value="{{ copy_source.pk }}">{% endif %}{% if form.non_field_errors %}<div class="form-errors">{{ form.non_field_errors }}</div>{% endif %}{% for field in form %}<div class="field"><label for="{{ field.id_for_label }}">{{ field.label }}</label>{{ field }}{{ field.errors }}</div>{% endfor %}<div class="form-actions"><button class="button" type="submit">Create order</button><a href="{% url 'order_list' %}">Cancel</a></div></form></section>
+<section class="panel form-panel"><form method="post">{% csrf_token %}{% if copy_source %}<input type="hidden" name="copy_from" value="{{ copy_source.pk }}">{% endif %}{% if form.non_field_errors %}<div class="form-errors">{{ form.non_field_errors }}</div>{% endif %}{% for field in form %}<div class="field">{% if field.is_hidden %}{{ field }}{% else %}<label for="{{ field.id_for_label }}">{{ field.label }}</label>{{ field }}{% endif %}{{ field.errors }}</div>{% endfor %}<div class="form-actions"><button class="button" type="submit">Create order</button><a href="{% url 'order_list' %}">Cancel</a></div></form></section>
+<script src="{% static 'product_unit_snapshot.js' %}" defer></script>
 {% endblock %}

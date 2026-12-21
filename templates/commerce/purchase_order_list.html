@@ -1,1 +1,43 @@
-{% extends "base.html" %}{% block title %}Purchasing · TitanByte{% endblock %}{% block content %}<header class="page-header"><div><p class="eyebrow">Purchasing</p><h1>Purchase orders</h1><p>Receive stock only after a purchase order is approved. Saved unit prices are not currently recorded.</p></div><div class="actions"><a class="button secondary" href="{% url 'purchase_order_export' %}">Download CSV</a><a class="button" href="{% url 'purchase_order_create' %}">New purchase order</a></div></header><section class="panel"><div class="table-wrap"><table><thead><tr><th>PO</th><th>Supplier</th><th>Location</th><th>Status</th><th>Items and actions</th></tr></thead><tbody>{% for o in orders %}<tr><td><a href="{% url 'purchase_order_document' o.pk %}">#{{ o.pk }} · Print / share</a></td><td>{{ o.supplier.name }}</td><td>{{ o.location.name }}</td><td>{{ o.get_status_display }}</td><td>{% for line in o.lines.all %}{{ line.description|default:line.product.name }}: {{ line.quantity_received }}/{{ line.quantity }}<br>{% endfor %}{% if active_membership.role == 'owner' or active_membership.role == 'admin' or active_membership.role == 'manager' %}<a class="button secondary" href="{% url 'purchase_order_create' %}?copy_from={{ o.pk }}">Create repeat draft</a>{% endif %}{% if o.status == 'approved' %}<a class="button secondary" href="{% url 'purchase_order_receive_bulk' o.pk %}">Receive items</a>{% elif o.status == 'draft' %}<form method="post" action="{% url 'purchase_order_approve' o.pk %}">{% csrf_token %}<button class="link-button" type="submit">Approve</button></form>{% endif %}</td></tr>{% empty %}<tr><td colspan="5">No purchase orders yet.</td></tr>{% endfor %}</tbody></table></div></section>{% include "pagination.html" with page=page_obj label="Purchase orders" previous_url=previous_url next_url=next_url %}{% endblock %}
+{% extends "base.html" %}
+{% block title %}Purchasing · TitanByte{% endblock %}
+{% block content %}
+<header class="page-header">
+  <div><p class="eyebrow">Purchasing</p><h1>Purchase orders</h1><p>Receive stock only after a purchase order is approved. Saved unit prices are not currently recorded.</p></div>
+  <div class="actions"><a class="button secondary" href="{% url 'purchase_order_export' %}">Download CSV</a><a class="button" href="{% url 'purchase_order_create' %}">New purchase order</a></div>
+</header>
+<section class="panel">
+  <div class="table-wrap"><table>
+    <thead><tr><th>PO</th><th>Supplier</th><th>Location</th><th>Status</th><th>Prepared by</th><th>Items and actions</th></tr></thead>
+    <tbody>
+    {% for o in orders %}
+      <tr>
+        <td><a href="{% url 'purchase_order_document' o.pk %}">#{{ o.pk }} · Print / share</a></td>
+        <td>{{ o.supplier.name }}</td><td>{{ o.location.name }}</td><td>{{ o.get_status_display }}</td>
+        <td>{% if o.system_prepared %}System · review required{% elif o.created_by %}{{ o.created_by.get_full_name|default:o.created_by.username }}{% else %}Unknown{% endif %}</td>
+        <td>
+          {% for line in o.lines.all %}{{ line.description|default:line.product.name }}: {{ line.quantity_received }}/{{ line.quantity }}<br>{% endfor %}
+          {% if active_membership.role == 'owner' or active_membership.role == 'admin' or active_membership.role == 'manager' %}<a class="button secondary" href="{% url 'purchase_order_create' %}?copy_from={{ o.pk }}">Create repeat draft</a>{% endif %}
+          {% if o.status == 'approved' %}
+            <a class="button secondary" href="{% url 'purchase_order_receive_bulk' o.pk %}">Receive items</a>
+            {% if active_membership.role == 'owner' or active_membership.role == 'admin' or active_membership.role == 'manager' %}
+              <form method="post" action="{% url 'purchase_order_expected_delivery_update' o.pk %}">
+                {% csrf_token %}
+                <label for="expected-delivery-{{ o.pk }}">Supplier expected delivery date</label>
+                <input id="expected-delivery-{{ o.pk }}" type="date" name="expected_delivery_date" value="{{ o.expected_delivery_date|date:'Y-m-d' }}">
+                <p class="muted">Leave blank to clear{% if o.expected_delivery_date %}; current date {{ o.expected_delivery_date }}{% endif %}.</p>
+                <button class="button secondary" type="submit">Save delivery date</button>
+              </form>
+            {% elif o.expected_delivery_date %}
+              <p>Expected delivery: {{ o.expected_delivery_date }}</p>
+            {% endif %}
+          {% elif o.status == 'draft' %}
+            <form method="post" action="{% url 'purchase_order_approve' o.pk %}">{% csrf_token %}<button class="link-button" type="submit">Approve</button></form>
+          {% endif %}
+        </td>
+      </tr>
+    {% empty %}<tr><td colspan="6">No purchase orders yet.</td></tr>{% endfor %}
+    </tbody>
+  </table></div>
+</section>
+{% include "pagination.html" with page=page_obj label="Purchase orders" previous_url=previous_url next_url=next_url %}
+{% endblock %}

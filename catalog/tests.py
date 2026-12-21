@@ -1,14 +1,16 @@
 from django.contrib.auth.models import User
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, transaction, close_old_connections, connections
 from decimal import Decimal
 import uuid
 from unittest.mock import patch
-from django.test import TestCase
+from django.test import TestCase, TransactionTestCase, skipUnlessDBFeature
 from django.urls import reverse
 from accounts.models import Membership, Organization
 from .codes import compressed_name
 from .models import Category, Product, ProductCode, StockLocation
-from .services import CodeConflict, create_product, search_products
+from .services import CodeConflict, create_product, search_products, update_product, products_with_quantity_history
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 class CatalogTests(TestCase):
     def setUp(self):
@@ -24,10 +26,72 @@ class CatalogTests(TestCase):
         self.assertEqual(second.primary_code, "FILOF02")
         self.assertEqual(compressed_name("10mm Drill Bit"), "10MMDB")
 
+    def test_configured_product_limit_blocks_new_active_products_but_not_archived_replacements(self):
+        from billing.models import BillingPlan, OrganizationSubscription
+        first=create_product(organization=self.organization,actor=self.user,category=self.category,name="First item")
+        plan=BillingPlan.objects.create(code="catalog-limit-test",name="Catalog limit test",module_codes=[],
+            feature_limits={"products":1},period_days=30)
+        OrganizationSubscription.objects.create(organization=self.organization,plan=plan,
+            status=OrganizationSubscription.Status.ACTIVE)
+        with self.assertRaisesMessage(ValueError,"configured limit of 1 active product"):
+            create_product(organization=self.organization,actor=self.user,category=self.category,name="Blocked item")
+        self.assertEqual(Product.objects.filter(organization=self.organization,is_archived=False).count(),1)
+        first.is_archived=True; first.save(update_fields=("is_archived",))
+        replacement=create_product(organization=self.organization,actor=self.user,category=self.category,name="Replacement item")
+        self.assertFalse(replacement.is_archived)
+
+    def test_product_limit_is_unlimited_without_subscription_or_without_configured_key(self):
+        from billing.models import BillingPlan, OrganizationSubscription
+        create_product(organization=self.organization,actor=self.user,category=self.category,name="Legacy item")
+        plan=BillingPlan.objects.create(code="unlimited-test",name="No product limit",module_codes=[],
+            feature_limits={"members":4},period_days=30)
+        OrganizationSubscription.objects.create(organization=self.organization,plan=plan,
+            status=OrganizationSubscription.Status.ACTIVE)
+        created=create_product(organization=self.organization,actor=self.user,category=self.category,name="Another item")
+        self.assertTrue(created.pk)
+
     def test_category_names_are_unique_case_insensitively(self):
         with self.assertRaises(IntegrityError):
             with transaction.atomic():
                 Category.objects.create(organization=self.organization, name="filters", code_prefix="FLT")
+
+    def test_unit_can_change_before_use_but_is_locked_after_stock_history(self):
+        from inventory.services import apply_stock_transaction
+        product=create_product(organization=self.organization,actor=self.user,category=self.category,name="Unit controlled part")
+        update_product(organization=self.organization,actor=self.user,product=product,category=self.category,name=product.name,unit="box")
+        self.assertEqual(Product.objects.get(pk=product.pk).unit,"box")
+        location=StockLocation.objects.create(organization=self.organization,name="Main",code="MAIN")
+        apply_stock_transaction(organization=self.organization,actor=self.user,product_id=product.pk,kind="receive",
+            changes=[(location,Decimal("3"))],reason="Opening stock",idempotency_key=uuid.uuid4())
+        product.refresh_from_db()
+        with self.assertRaisesMessage(ValueError,"already has stock or commercial quantity history"):
+            update_product(organization=self.organization,actor=self.user,product=product,category=self.category,name=product.name,unit="carton")
+        self.assertEqual(Product.objects.get(pk=product.pk).unit,"box")
+
+    def test_unit_history_guard_covers_count_rules_and_commercial_lines(self):
+        from inventory.models import ReorderRule
+        from inventory.stocktakes import create_stocktake
+        from commerce.models import Party, Quote, QuoteLine
+        from commerce.services import create_order, create_purchase_order
+        counted=create_product(organization=self.organization,actor=self.user,category=self.category,name="Counted unit")
+        stocktake_location=StockLocation.objects.create(organization=self.organization,name="Count location",code="COUNT")
+        stocktake=create_stocktake(organization=self.organization,actor=self.user,location_id=stocktake_location.pk)
+        configured=create_product(organization=self.organization,actor=self.user,category=self.category,name="Rule unit")
+        ReorderRule.objects.create(organization=self.organization,product=configured,location=stocktake_location,reorder_point=1,target_level=2)
+        quoted=create_product(organization=self.organization,actor=self.user,category=self.category,name="Quote unit")
+        customer=Party.objects.create(organization=self.organization,kind=Party.Kind.CUSTOMER,name="Unit history customer")
+        quote=Quote.objects.create(organization=self.organization,customer=customer,created_by=self.user)
+        QuoteLine.objects.create(quote=quote,product=quoted,description=quoted.name,quantity=Decimal("2"),unit_price=Decimal("1.00"))
+        ordered=create_product(organization=self.organization,actor=self.user,category=self.category,name="Ordered unit")
+        from inventory.services import apply_stock_transaction
+        apply_stock_transaction(organization=self.organization,actor=self.user,product_id=ordered.pk,kind="receive",
+            changes=[(stocktake_location,Decimal("5"))],reason="Opening stock for unit-history test",idempotency_key=uuid.uuid4())
+        create_order(organization=self.organization,actor=self.user,customer=customer,location=stocktake_location,lines=[(ordered.pk,"2","1.00")])
+        purchased=create_product(organization=self.organization,actor=self.user,category=self.category,name="Purchased unit")
+        supplier=Party.objects.create(organization=self.organization,kind=Party.Kind.SUPPLIER,name="Unit history supplier")
+        create_purchase_order(organization=self.organization,actor=self.user,supplier=supplier,location=stocktake_location,lines=[(purchased.pk,"3")])
+        expected={counted.pk,configured.pk,quoted.pk,ordered.pk,purchased.pk}
+        self.assertEqual(set(products_with_quantity_history(expected)),expected)
 
     def test_existing_code_is_preserved_and_alias_search_resolves_same_product(self):
         product = create_product(organization=self.organization, actor=self.user, category=self.category, name="Oil Filter", existing_code="old-8921", alternate_codes=["OL-4420"])
@@ -209,6 +273,29 @@ class CatalogTests(TestCase):
         unchanged.refresh_from_db()
         self.assertEqual(unchanged.category_id,self.category.pk)
 
+    def test_bulk_edit_rejects_unit_changes_after_stock_quantities_exist(self):
+        from inventory.services import apply_stock_transaction
+        product=create_product(organization=self.organization,actor=self.user,category=self.category,name="Measured part")
+        location=StockLocation.objects.create(organization=self.organization,name="Measured warehouse",code="MEASURE")
+        apply_stock_transaction(organization=self.organization,actor=self.user,product_id=product.pk,kind="receive",
+            changes=[(location,Decimal("4"))],reason="Opening stock",idempotency_key=uuid.uuid4())
+        self.client.force_login(self.user)
+        response=self.client.post(reverse("product_bulk_edit"),{"products":[product.pk],"unit":"box"})
+        self.assertEqual(response.status_code,200)
+        self.assertContains(response,"already have stock or commercial quantity history")
+        product.refresh_from_db()
+        self.assertEqual(product.unit,"each")
+        detail=self.client.get(reverse("product_edit",args=(product.pk,)))
+        self.assertTrue(detail.context["form"].fields["unit"].disabled)
+        self.assertContains(detail,"Locked because this product already has stock or commercial quantity history")
+        response=self.client.post(reverse("product_edit",args=(product.pk,)),{
+            "category":self.category.pk,"name":product.name,"alternate_codes":"","unit":"box",
+            "description":"","preferred_supplier":"",
+        })
+        self.assertEqual(response.status_code,302)
+        product.refresh_from_db()
+        self.assertEqual(product.unit,"each")
+
     def test_bulk_edit_rejects_foreign_and_archived_products_without_changes(self):
         foreign=Organization.objects.create(name="Foreign")
         foreign_user=User.objects.create_user(username="foreign-owner",password="test-pass-12345")
@@ -310,3 +397,41 @@ class CatalogTests(TestCase):
         second = self.client.get(reverse("product_list"), {"page": "2"})
         self.assertEqual(len(first.context["products"]), 50)
         self.assertEqual(len(second.context["products"]), 2)
+
+
+@skipUnlessDBFeature("has_select_for_update")
+class ProductLimitConcurrencyTests(TransactionTestCase):
+    reset_sequences=True
+
+    def test_concurrent_creation_cannot_overshoot_configured_product_limit(self):
+        from billing.models import BillingPlan, OrganizationSubscription
+        user=User.objects.create_user(username="limit-race-owner",password="test-pass-12345")
+        organization=Organization.objects.create(name="Product limit race")
+        Membership.objects.create(user=user,organization=organization,role=Membership.Role.OWNER)
+        category=Category.objects.create(organization=organization,name="Race parts",code_prefix="RAC")
+        plan=BillingPlan.objects.create(code="product-limit-race",name="Product limit race",module_codes=[],
+            feature_limits={"products":1},period_days=30)
+        OrganizationSubscription.objects.create(organization=organization,plan=plan,
+            status=OrganizationSubscription.Status.ACTIVE)
+        barrier=Barrier(2)
+
+        def create(index):
+            close_old_connections()
+            try:
+                actor=User.objects.get(pk=user.pk)
+                org=Organization.objects.get(pk=organization.pk)
+                local_category=Category.objects.get(pk=category.pk)
+                barrier.wait(timeout=5)
+                try:
+                    product=create_product(organization=org,actor=actor,category=local_category,
+                        name=f"Concurrent product {index}")
+                    return ("created",product.pk)
+                except ValueError as error:
+                    return ("blocked",str(error))
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results=list(pool.map(create,(1,2)))
+        self.assertEqual(sorted(result[0] for result in results),["blocked","created"])
+        self.assertEqual(Product.objects.filter(organization=organization,is_archived=False).count(),1)

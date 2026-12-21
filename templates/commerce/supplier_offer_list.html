@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% block title %}Supplier offers · TitanByte{% endblock %}
+{% block content %}
+<header class="page-heading">
+  <div><p class="eyebrow">PURCHASING · SOURCING</p><h1>Supplier offers</h1>
+  <p class="muted">Compare recorded prices by product, currency and minimum quantity. Prices are ordered within each quantity threshold; compare only matching units and thresholds. These are user-recorded observations, not live-verified supplier data.</p></div>
+  <div class="actions"><a class="button secondary" href="{% url 'supplier_offer_export' %}">Download CSV</a><a class="button" href="{% url 'supplier_offer_create' %}">Record supplier offer</a></div>
+</header>
+<section class="panel">
+  <form method="get" class="filter-form" aria-label="Filter supplier offers">
+    <div class="field"><label for="offer-product">Product</label><select id="offer-product" name="product"><option value="">All products</option>{% for product in products %}<option value="{{ product.pk }}" {% if product_filter == product.pk|stringformat:"s" %}selected{% endif %}>{{ product.name }} · {{ product.primary_code }}</option>{% endfor %}</select></div>
+    <div class="field"><label for="offer-currency">Currency</label><input id="offer-currency" name="currency" maxlength="3" pattern="[A-Za-z]{3}" value="{{ currency_filter }}" placeholder="Any"></div>
+    <div class="field"><button class="button secondary" type="submit">Filter</button></div>
+  </form>
+</section>
+{% for group in groups %}
+<section class="panel offer-group" aria-labelledby="offer-group-{{ forloop.counter }}">
+  <header class="section-heading"><div><h2 id="offer-group-{{ forloop.counter }}">{{ group.product.name }} <span class="muted">({{ group.product.primary_code }})</span></h2><p class="muted">Currency {{ group.currency_code }} · price per {{ group.offers.0.unit_snapshot }}</p></div><a href="{% url 'supplier_offer_create' %}?product={{ group.product.pk }}">Add observation</a></header>
+  {% if group.has_more %}<p class="muted">Showing the first 100 observations in comparison order. Download the CSV for the complete history.</p>{% endif %}
+  <div class="table-scroll"><table><thead><tr><th>Supplier</th><th>Unit amount</th><th>Minimum</th><th>Evidence</th><th>Availability</th><th>Source / reference</th><th>Observed</th><th>Valid until</th></tr></thead><tbody>
+  {% for offer in group.offers %}<tr>
+    <td>{{ offer.supplier.name }}</td><td>{{ offer.unit_price_amount }} {{ group.currency_code }}</td><td>{{ offer.quantity_threshold }} {{ offer.unit_snapshot }}</td>
+    <td><strong>{{ offer.comparison_status }}</strong><br><span class="muted">{{ offer.get_evidence_type_display }}</span></td>
+    <td>{{ offer.get_availability_display }}</td><td>{{ offer.provenance }}</td><td>{{ offer.observed_at|date:"Y-m-d H:i" }}</td><td>{{ offer.valid_until|default:"Not recorded" }}</td>
+  </tr>{% endfor %}
+  </tbody></table></div>
+</section>
+{% empty %}
+<section class="panel empty-state"><h2>No supplier offers recorded</h2><p>Record a supplier quote, historical reference or unconfirmed estimate. Each observation stays in history, including expired quotes.</p><a class="button" href="{% url 'supplier_offer_create' %}">Record supplier offer</a></section>
+{% endfor %}
+{% include "pagination.html" with page=page_obj label="Supplier offer groups" previous_url=previous_url next_url=next_url %}
+{% endblock %}

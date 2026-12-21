@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block title %}Registration unavailable · StockSystem{% endblock %}
+{% block content %}
+<section class="auth-card">
+  <p class="eyebrow">ACCOUNT SETUP</p>
+  <h1>Registration unavailable</h1>
+  <p class="muted">Public workspace registration is not configured. Ask an existing workspace owner for an invitation.</p>
+  <a class="button secondary full-width" href="{% url 'login' %}">Return to sign in</a>
+</section>
+{% endblock %}

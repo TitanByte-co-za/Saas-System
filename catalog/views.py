@@ -108,6 +108,20 @@ def product_bulk_edit(request):
             products=list(Product.objects.select_for_update().filter(organization=organization,is_archived=False,pk__in=selected_ids).order_by("pk"))
             if len(products)!=len(selected_ids):
                 form.add_error("products","One or more selected products are no longer active in this workspace. Refresh and try again.")
+            elif form.cleaned_data["unit"] and any(product.unit!=form.cleaned_data["unit"] for product in products):
+                from .services import products_with_quantity_history
+                used=products_with_quantity_history(product.pk for product in products if product.unit!=form.cleaned_data["unit"])
+                if used:
+                    form.add_error("unit","One or more selected products already have stock or commercial quantity history. Keep the current unit or create a new product; existing quantities cannot be converted safely.")
+                else:
+                    for product in products:
+                        if form.cleaned_data["category"]:
+                            product.category=form.cleaned_data["category"]
+                        if form.cleaned_data["unit"]:
+                            product.unit=form.cleaned_data["unit"]
+                        product.save(update_fields=("category","unit","updated_at"))
+                    messages.success(request,f"Updated {len(products)} product{'s' if len(products)!=1 else ''}. Stock codes and balances were not changed.")
+                    return redirect("product_list")
             else:
                 for product in products:
                     if form.cleaned_data["category"]:
@@ -243,9 +257,11 @@ def product_edit(request, product_id):
             from django.db import transaction
             from commerce.sourcing import set_preferred_supplier
             with transaction.atomic():
-                update_product(organization=organization, actor=request.user, product=product, category=data["category"], name=data["name"], alternate_codes=data["alternate_codes"], unit=data["unit"], description=data["description"])
                 supplier=supplier_form.cleaned_data["preferred_supplier"]
                 set_preferred_supplier(product=product,supplier=supplier,organization=organization)
+                # Sourcing locks suppliers before the product. Keep that order
+                # when updating catalogue fields in the same transaction.
+                update_product(organization=organization, actor=request.user, product=product, category=data["category"], name=data["name"], alternate_codes=data["alternate_codes"], unit=data["unit"], description=data["description"])
         except (CodeConflict, IntegrityError, ValueError, ValidationError) as error:
             form.add_error(None, str(error))
         else:

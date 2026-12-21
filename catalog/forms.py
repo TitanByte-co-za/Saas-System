@@ -49,7 +49,7 @@ class ProductEditForm(forms.Form):
     category = forms.ModelChoiceField(queryset=Category.objects.none())
     name = forms.CharField(max_length=200)
     alternate_codes = forms.CharField(required=False, widget=forms.Textarea(attrs={"rows": 3}), help_text="One alternate code per line. Existing codes cannot be removed.")
-    unit = forms.CharField(max_length=24)
+    unit = forms.CharField(max_length=24,help_text="After stock or commercial quantities have been recorded, this unit is locked to preserve the meaning of history.")
     description = forms.CharField(required=False, widget=forms.Textarea(attrs={"rows": 3}))
     def __init__(self, *args, organization, product, **kwargs):
         super().__init__(*args, **kwargs)
@@ -58,6 +58,11 @@ class ProductEditForm(forms.Form):
             self.initial = {**self.initial, "category": product.category_id, "name": product.name,
                             "alternate_codes": "\n".join(product.codes.filter(is_primary=False).values_list("code", flat=True)),
                             "unit": product.unit, "description": product.description}
+        self.fields["unit"].initial=product.unit
+        from .services import product_has_quantity_history
+        if product_has_quantity_history(product):
+            self.fields["unit"].disabled=True
+            self.fields["unit"].help_text="Locked because this product already has stock or commercial quantity history. Create a new product to use another unit."
         self.primary_code = product.codes.get(is_primary=True).code
     def clean_alternate_codes(self):
         values = []
@@ -78,7 +83,7 @@ class ProductEditForm(forms.Form):
 class BulkProductEditForm(forms.Form):
     products = forms.ModelMultipleChoiceField(queryset=Product.objects.none(), widget=forms.MultipleHiddenInput)
     category = forms.ModelChoiceField(queryset=Category.objects.none(), required=False, empty_label="Leave unchanged")
-    unit = forms.CharField(max_length=24, required=False, help_text="Leave blank to keep each product's current unit.")
+    unit = forms.CharField(max_length=24, required=False, help_text="Leave blank to keep each product's current unit. Products with stock or commercial quantity history cannot change units.")
     def __init__(self, *args, organization, **kwargs):
         super().__init__(*args, **kwargs)
         self.fields["products"].queryset = Product.objects.filter(organization=organization,is_archived=False).order_by("pk")

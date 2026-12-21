@@ -1,16 +1,31 @@
 {% extends "base.html" %}
 {% block title %}Overview · StockSystem{% endblock %}
 {% block content %}
-<div class="page-heading"><div><p class="eyebrow">WORKSPACE</p><h1>Good to see you, {{ user.first_name|default:user.username }}</h1><p class="muted">A clear view of your stock operations.</p></div></div>
+<div class="page-heading"><div><p class="eyebrow">WORKSPACE</p><h1>Operational workspace</h1><p class="muted">Your business, automated.</p></div>{% if can_manage_commerce %}<a class="button" href="{% url 'quote_create' %}">+ New quotation</a>{% endif %}</div>
 {% if active_membership %}
-<section class="stats" aria-label="Workspace summary">
+<section class="workspace-queues" aria-label="Operational queues">
+  <section class="queue-panel" aria-labelledby="todo-heading"><div class="queue-heading"><h2 id="todo-heading">What do I need to do?</h2><span class="count-badge">{{ todo_tasks|length }}</span></div>
+    {% if todo_tasks %}<ul class="queue-list">{% for task in todo_tasks %}<li><div><strong>{{ task.title }}</strong><p>{{ task.details }}</p></div><span class="tag">{{ task.kind }}</span><a class="button small" href="{{ task.href }}">Open</a></li>{% endfor %}</ul>{% else %}<p class="empty-state compact">No open tasks in this queue.</p>{% endif %}
+  </section>
+  <section class="queue-panel" aria-labelledby="done-heading"><div class="queue-heading"><h2 id="done-heading">What has TitanByte already done for me?</h2><span class="count-badge">{{ completed_tasks|length }}</span></div>
+    {% if completed_tasks %}<ul class="queue-list">{% for task in completed_tasks %}<li><div><strong>{{ task.title }}</strong><p>{{ task.details }} · {{ task.created_at|date:"j M, H:i" }}</p></div><span class="tag">{{ task.kind }}</span><a class="button secondary small" href="{{ task.href }}">View</a></li>{% endfor %}</ul>{% else %}<p class="empty-state compact">Completed stock work will appear here when recorded.</p>{% endif %}
+  </section>
+  <section class="queue-panel" aria-labelledby="waiting-heading"><div class="queue-heading"><h2 id="waiting-heading">What are we waiting for?</h2><span class="count-badge">{{ waiting_tasks|length }}</span></div>
+    {% if waiting_tasks %}<ul class="queue-list">{% for task in waiting_tasks %}<li><div><strong>{{ task.title }}</strong><p>{{ task.details }}</p></div><span class="tag">{{ task.kind }}</span><a class="button secondary small" href="{{ task.href }}">View</a></li>{% endfor %}</ul>{% else %}<p class="empty-state compact">Nothing is currently waiting on a supplier or customer.</p>{% endif %}
+  </section>
+</section>
+{% if has_catalog or has_inventory %}<section class="stats" aria-label="Workspace summary">
+  {% if has_catalog %}
   <article class="stat"><span>Active products</span><strong>{{ product_count }}</strong><a href="{% url 'product_list' %}">View products</a></article>
   <article class="stat"><span>Stock locations</span><strong>{{ location_count }}</strong><a href="{% url 'location_list' %}">View locations</a></article>
+  {% endif %}
+  {% if has_inventory %}
   <article class="stat"><span>Stock transactions</span><strong>{{ movement_count }}</strong><a href="{% url 'movement_list' %}">View activity</a></article>
   <article class="stat"><span>Out of stock</span><strong>{{ low_stock_count }}</strong><a href="{% url 'product_list' %}">Review catalogue</a></article>
   <article class="stat"><span>Replenishment suggestions</span><strong>{{ reorder_alert_count }}</strong><a href="{% url 'reorder_list' %}">Review reorder rules</a></article>
-</section>
+</section>{% endif %}{% endif %}
 {% if active_reorder_alerts %}<section class="panel"><div class="section-heading"><h2>Stock needs attention</h2><a href="{% url 'reorder_list' %}">Review all suggestions</a></div><ul class="simple-list">{% for alert in active_reorder_alerts %}<li><span>{{ alert.rule.product.name }} at {{ alert.rule.location.name }} is at or below its reorder point.</span><a href="{% url 'reorder_list' %}">Review</a></li>{% endfor %}</ul></section>{% endif %}
+{% if has_catalog %}
 {% if category_count == 0 %}
 <section class="panel"><h2>Set up your workspace</h2><p>Start by adding a product category. You can then add a stock location and products.</p>{% if can_manage_catalog %}<a class="button" href="{% url 'category_create' %}">Add a category</a>{% else %}<p class="muted">Ask a workspace manager to complete setup.</p>{% endif %}</section>
 {% elif location_count == 0 %}
@@ -23,6 +38,7 @@
 <section class="panel"><div class="section-heading"><div><h2>Common stock tasks</h2><p class="muted">Keep stock records current as work happens.</p></div></div><div class="actions"><a class="button" href="{% url 'transaction_create' %}">Record stock</a><a class="button secondary" href="{% url 'stocktake_list' %}">Start a stocktake</a><a class="button secondary" href="{% url 'reorder_list' %}">Review replenishment</a></div></section>
 {% else %}
 <section class="panel"><h2>Workspace activity</h2><p>Review catalogue, activity and replenishment information for your organization.</p><div class="actions"><a class="button secondary" href="{% url 'product_list' %}">Products</a><a class="button secondary" href="{% url 'movement_list' %}">Stock activity</a><a class="button secondary" href="{% url 'reorder_list' %}">Replenishment</a></div></section>
+{% endif %}
 {% endif %}
 {% if organizations|length > 1 %}<section class="panel"><h2>Switch organization</h2><form method="post" action="{% url 'organization_switch' %}" class="inline-form">{% csrf_token %}<label for="organization_id">Organization</label><select name="organization_id" id="organization_id">{% for membership in organizations %}<option value="{{ membership.organization_id }}" {% if membership.organization_id == active_membership.organization_id %}selected{% endif %}>{{ membership.organization.name }}</option>{% endfor %}</select><button class="button secondary">Switch</button></form></section>{% endif %}
 {% else %}<section class="empty-state"><h1>Create your organization</h1><p>Start by setting up the workspace for your business.</p><a class="button" href="{% url 'organization_create' %}">Create organization</a></section>{% endif %}

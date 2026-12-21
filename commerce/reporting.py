@@ -4,12 +4,12 @@ import csv
 import io
 from itertools import chain
 
-from django.db.models import Count, Sum, F, DecimalField, ExpressionWrapper, Value, OuterRef, Subquery
+from django.db.models import Count, Sum, F, DecimalField, ExpressionWrapper, Value, OuterRef, Subquery, Q, Exists
 from django.db.models import Prefetch
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 
-from .models import DispatchLine, DispatchRequest, GoodsReceipt, Party, PurchaseOrder, PurchaseOrderLine, Quote, QuoteLine, SalesOrder, SalesOrderLine, SalesReturn, SalesReturnLine
+from .models import DispatchLine, DispatchRequest, GoodsReceipt, Party, PurchaseOrder, PurchaseOrderLine, Quote, QuoteLine, SalesOrder, SalesOrderLine, SalesReturn, SalesReturnLine, SupplierReturn, SupplierReturnLine
 from catalog.models import Product
 from inventory.models import StockBalance, StockMovement
 from inventory.services import reorder_recommendations, stock_availability_queryset
@@ -53,7 +53,7 @@ def operational_report(organization, days=30):
             movement_count=Count("pk"),quantity=Sum(ExpressionWrapper(-F("quantity_delta"),
                 output_field=DecimalField(max_digits=18,decimal_places=3)))).order_by("product__unit"))
 
-    order_totals = {"open": Decimal("0.00"), "complete": Decimal("0.00"), "cancelled": Decimal("0.00")}
+    order_totals = {"draft": Decimal("0.00"), "open": Decimal("0.00"), "complete": Decimal("0.00"), "cancelled": Decimal("0.00")}
     amount = ExpressionWrapper(F("lines__quantity") * F("lines__unit_price"), output_field=DecimalField(max_digits=37, decimal_places=5))
     order_statuses = SalesOrder.objects.filter(organization=organization, created_at__gte=since).values("status").annotate(
         order_count=Count("pk", distinct=True), order_value=Coalesce(Sum(amount), Value(Decimal("0.00"))),
@@ -185,9 +185,9 @@ def party_directory_csv(organization, kind):
 
 
 COMMERCIAL_EXPORT_COLUMNS=(
-    "record_type","record_id","line_id","status","created_at","reviewed_at","related_record_id",
-    "party_name","location_name","reason","product_code","product_description","quantity",
-    "quantity_received","restock_quantity","unit_price_amount_no_currency_or_tax","price_note",
+    "record_type","record_id","line_id","status","created_at","reviewed_at","expected_delivery_date","related_record_id",
+    "party_name","location_name","reason","product_code","product_description","product_unit","product_unit_verified","quantity",
+    "quantity_received","restock_quantity","unit_price_amount_no_currency_or_tax","price_note","quantity_dispatched","fulfillment_history_complete",
 )
 
 
@@ -197,7 +197,21 @@ def commercial_export_queryset(organization,kind):
         lines=QuoteLine.objects.filter(product__organization=organization).select_related("product").prefetch_related("product__codes").order_by("pk")
         return Quote.objects.filter(organization=organization,customer__organization=organization).select_related("customer").prefetch_related(Prefetch("lines",queryset=lines)).order_by("pk")
     if kind=="orders":
-        lines=SalesOrderLine.objects.filter(product__organization=organization).select_related("product").prefetch_related("product__codes").order_by("pk")
+        amount_field=DecimalField(max_digits=18,decimal_places=3)
+        dispatched=DispatchLine.objects.filter(sales_order_line_id=OuterRef("pk")).order_by().values("sales_order_line_id").annotate(
+            total=Sum("quantity"),
+        ).values("total")[:1]
+        incomplete_dispatch=DispatchRequest.objects.filter(
+            sales_order_id=OuterRef("order_id"),lines__isnull=True,
+        )
+        lines=SalesOrderLine.objects.filter(product__organization=organization).annotate(
+            quantity_dispatched=Coalesce(
+                Subquery(dispatched,output_field=amount_field),
+                Value(Decimal("0.000"),output_field=amount_field),
+                output_field=amount_field,
+            ),
+            fulfillment_history_complete=~Exists(incomplete_dispatch),
+        ).select_related("product").prefetch_related("product__codes").order_by("pk")
         return SalesOrder.objects.filter(organization=organization,customer__organization=organization,location__organization=organization).select_related("customer","location").prefetch_related(Prefetch("lines",queryset=lines)).order_by("pk")
     if kind=="purchase-orders":
         lines=PurchaseOrderLine.objects.filter(product__organization=organization).select_related("product").prefetch_related("product__codes").order_by("pk")
@@ -205,47 +219,75 @@ def commercial_export_queryset(organization,kind):
     if kind=="returns":
         lines=SalesReturnLine.objects.filter(order_line__product__organization=organization).select_related("order_line__product").prefetch_related("order_line__product__codes").order_by("pk")
         return SalesReturn.objects.filter(organization=organization,order__organization=organization,order__customer__organization=organization,order__location__organization=organization).select_related("order__customer","order__location").prefetch_related(Prefetch("lines",queryset=lines)).order_by("pk")
+    if kind=="supplier-returns":
+        lines=SupplierReturnLine.objects.filter(purchase_order_line__product__organization=organization).select_related("purchase_order_line__product").prefetch_related("purchase_order_line__product__codes").order_by("pk")
+        return SupplierReturn.objects.filter(organization=organization,purchase_order__organization=organization,
+            purchase_order__supplier__organization=organization,purchase_order__location__organization=organization).select_related(
+                "purchase_order__supplier","purchase_order__location").prefetch_related(Prefetch("lines",queryset=lines)).order_by("pk")
     if kind=="deliveries":
         lines=DispatchLine.objects.filter(sales_order_line__order__organization=organization).order_by("pk")
-        return DispatchRequest.objects.filter(organization=organization,sales_order__organization=organization,
-            sales_order__customer__organization=organization,sales_order__location__organization=organization).select_related(
+        return DispatchRequest.objects.filter(organization=organization).filter(
+            Q(sales_order__isnull=True) | Q(sales_order__organization=organization,
+                sales_order__customer__organization=organization,sales_order__location__organization=organization)
+        ).select_related(
                 "sales_order").prefetch_related(Prefetch("lines",queryset=lines)).order_by("pk")
     raise ValueError("Unsupported commercial export.")
 
 
 def commercial_export_rows(organization,kind):
     """Yield uniform document/line rows; an empty document still yields its header row."""
+    # A historical dispatch request without a sales_order FK cannot be
+    # attributed to any one order. Conservatively mark all exported order
+    # fulfillment histories incomplete for this workspace in that case.
+    unlinked_legacy_dispatch = kind=="orders" and DispatchRequest.objects.filter(
+        organization=organization, sales_order__isnull=True,
+    ).exists()
     for record in commercial_export_queryset(organization,kind).iterator(chunk_size=50):
+        expected_delivery_date = ""
         if kind=="quotes":
             party=record.customer.name; location=""; reason=""; reviewed=""; related=""
-            price_note="Saved amount only; currency and tax are not configured."
-            line_rows=((line.pk,line.product.primary_code,line.description,line.quantity,"","",line.unit_price) for line in record.lines.all())
+            price_note="Saved amount only; currency and tax are not configured. The product unit is considered historically verified only when the product record has not been edited since quote creation."
+            line_rows=((line.pk,line.product.primary_code,line.description,line.product.unit,
+                "true" if line.product.updated_at <= record.created_at else "false",
+                line.quantity,"","",line.unit_price) for line in record.lines.all())
         elif kind=="orders":
             party=record.customer.name; location=record.location.name; reason=""; reviewed=""; related=str(record.source_quote_id or "")
             price_note="Saved amount only; currency and tax are not configured."
-            line_rows=((line.pk,line.product.primary_code,line.description or line.product.name,line.quantity,"","",line.unit_price) for line in record.lines.all())
+            line_rows=((line.pk,line.product.primary_code,line.description or line.product.name,line.product.unit,
+                "true" if line.product.updated_at <= record.created_at else "false",
+                line.quantity,"","",line.unit_price,line.quantity_dispatched,
+                line.fulfillment_history_complete and not unlinked_legacy_dispatch) for line in record.lines.all())
         elif kind=="purchase-orders":
             party=record.supplier.name; location=record.location.name; reason=""; reviewed=""; related=""
+            expected_delivery_date=record.expected_delivery_date.isoformat() if record.expected_delivery_date else ""
             price_note="No purchase order unit price is stored."
-            line_rows=((line.pk,line.product.primary_code,line.description or line.product.name,line.quantity,line.quantity_received,"","") for line in record.lines.all())
+            line_rows=((line.pk,line.product.primary_code,line.description or line.product.name,line.product.unit,
+                "true" if line.product.updated_at <= record.created_at else "false",line.quantity,line.quantity_received,"","") for line in record.lines.all())
         elif kind=="returns":
             party=record.order.customer.name; location=record.order.location.name; reason=record.reason
             reviewed=record.reviewed_at.isoformat() if record.reviewed_at else ""; related=str(record.order_id)
             price_note="No return price, refund, currency, or tax amount is stored."
             line_rows=((line.pk,line.order_line.product.primary_code,line.order_line.description or line.order_line.product.name,
-                line.quantity,"",line.restock_quantity,"") for line in record.lines.all())
+                line.order_line.product.unit,"",line.quantity,"",line.restock_quantity,"") for line in record.lines.all())
+        elif kind=="supplier-returns":
+            party=record.purchase_order.supplier.name; location=record.purchase_order.location.name; reason=record.reason
+            reviewed=record.dispatched_at.isoformat() if record.dispatched_at else ""; related=str(record.purchase_order_id)
+            price_note="No supplier credit, refund, currency, or tax amount is stored."
+            line_rows=((line.pk,line.purchase_order_line.product.primary_code,line.purchase_order_line.description or line.purchase_order_line.product.name,
+                line.purchase_order_line.product.unit,"",line.quantity,"","","") for line in record.lines.all())
         else:
-            party=record.customer_name_snapshot; location=record.location_name_snapshot; reason=""; reviewed=""; related=str(record.sales_order_id)
+            party=record.customer_name_snapshot; location=record.location_name_snapshot; reason=""; reviewed=""; related=str(record.sales_order_id or "")
             price_note="No price, currency, tax, or payment amount is stored."
-            line_rows=((line.pk,line.product_code_snapshot,line.description_snapshot,line.quantity,"","","") for line in record.lines.all())
+            line_rows=((line.pk,line.product_code_snapshot,line.description_snapshot,line.sales_order_line.product.unit,"",line.quantity,"","","") for line in record.lines.all())
         status="dispatched" if kind=="deliveries" else record.status
         line_rows=iter(line_rows)
         first_line=next(line_rows,None)
         if first_line is None:
-            line_rows=("","","","","","","")
+            line_rows=("","","","","","","","","")
             line_rows=(line_rows,)
         else:
             line_rows=chain((first_line,),line_rows)
-        for line_id,code,description,quantity,received,restock,unit_price in line_rows:
-            yield (kind,str(record.pk),line_id,status,record.created_at.isoformat(),reviewed,related,
-                party,location,reason,code,description,quantity,received,restock,unit_price,price_note)
+        for line_id,code,description,unit,unit_verified,quantity,received,restock,unit_price,*extra in line_rows:
+            yield (kind,str(record.pk),line_id,status,record.created_at.isoformat(),reviewed,expected_delivery_date,related,
+                party,location,reason,code,description,unit,unit_verified,quantity,received,restock,unit_price,price_note,
+                extra[0] if extra else "", extra[1] if len(extra) > 1 else "")

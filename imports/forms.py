@@ -25,3 +25,37 @@ class ImportRowCorrectionForm(forms.Form):
     is_archived = forms.ChoiceField(choices=(("", "Choose active or archived"), ("false", "Active"), ("true", "Archived")))
     location_code = forms.CharField(max_length=24, required=False)
     quantity = forms.CharField(max_length=24, required=False, initial="0", help_text="Opening quantity. A positive amount needs an active location.")
+
+
+class QuoteHistoryImportUploadForm(forms.Form):
+    file = forms.FileField(label="StockSystem quotation export CSV")
+    source_workspace_key = forms.CharField(
+        max_length=128,
+        min_length=2,
+        label="Stable source workspace key",
+        help_text="A stable identifier you choose for this source workspace, such as legacy-main-2026. Reuse it for later imports from the same source.",
+        widget=forms.TextInput(attrs={"maxlength": 128, "autocomplete": "off"}),
+    )
+
+
+class QuoteHistoryImportConfirmForm(forms.Form):
+    confirm_source = forms.BooleanField(
+        required=True,
+        label="I am authorized to migrate this quotation export from the source workspace named above.",
+    )
+
+
+class SalesOrderImportUploadForm(forms.Form):
+    file = forms.FileField(label="StockSystem sales-order export CSV")
+    source_workspace_key = forms.CharField(
+        max_length=128, min_length=2, label="Stable source workspace key",
+        help_text="Reuse the same key for future exports from this source workspace.",
+        widget=forms.TextInput(attrs={"maxlength": 128, "autocomplete": "off"}),
+    )
+
+
+class SalesOrderImportConfirmForm(forms.Form):
+    confirm_source = forms.BooleanField(
+        required=True,
+        label="I am authorized to migrate this sales-order export from the named source workspace.",
+    )

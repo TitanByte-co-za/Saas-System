@@ -2,7 +2,6 @@ from django.contrib import messages
 from django.contrib.auth import login
 from django.contrib.auth.models import User
 from django.conf import settings
-from django.db import IntegrityError, transaction
 from django.db.models import Q
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
@@ -15,7 +14,7 @@ from functools import wraps
 from .forms import InvitationAcceptanceForm, MemberAddForm
 from .models import Membership, OrganizationInvitation
 from .services import (WRITE_ROLES, InvitationError, accept_invitation,
-                       create_invitation, invitation_by_token, invited_user_for_email,
+                       add_existing_member, create_invitation, invitation_by_token, invited_user_for_email, reactivate_member,
                        membership_required, revoke_invitation)
 
 def _protect_invitation_response(view):
@@ -66,10 +65,9 @@ def member_list(request):
                     form.add_error("email","This user already has a membership in this organization.")
                 else:
                     try:
-                        with transaction.atomic():
-                            Membership.objects.create(organization=org,user=user,role=form.cleaned_data["role"])
-                    except IntegrityError:
-                        form.add_error("email","This account was added by another request. Refresh the member list.")
+                        add_existing_member(organization=org,actor=request.user,user=user,role=form.cleaned_data["role"])
+                    except InvitationError as exc:
+                        form.add_error(None,str(exc))
                     else:
                         messages.success(request,"Organization member added.")
                         return redirect("member_list")
@@ -201,8 +199,16 @@ def member_update(request,membership_id):
         if action not in ("save","deactivate","reactivate"):
             messages.error(request,"Unknown member action.")
             return redirect("member_list")
+        if action=="reactivate":
+            try:
+                reactivate_member(organization=current.organization,actor=request.user,
+                    membership_id=target.pk,role=role)
+            except InvitationError as exc:
+                messages.error(request,str(exc))
+            else:
+                messages.success(request,"Member access updated.")
+            return redirect("member_list")
         if action=="deactivate": target.is_active=False
-        elif action=="reactivate": target.is_active=True
         target.role=role
         target.save(update_fields=("role","is_active"))
         messages.success(request,"Member access updated.")

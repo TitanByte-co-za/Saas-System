@@ -1,0 +1,45 @@
+{% extends "base.html" %}
+{% block title %}Enquiries · StockSystem{% endblock %}
+{% block content %}
+<header class="page-header">
+  <div><p class="eyebrow">SALES</p><h1>Customer enquiries</h1><p>Capture requests, assign their next step, and turn qualified enquiries into quotations.</p></div>
+  {% if active_membership.role == 'owner' or active_membership.role == 'admin' or active_membership.role == 'manager' %}<a class="button" href="{% url 'enquiry_create' %}">New enquiry</a>{% endif %}
+</header>
+<section class="panel">
+  <form method="post" class="filter-row" role="search">
+    {% csrf_token %}
+    <label for="enquiry-search">Search enquiries</label>
+    <input id="enquiry-search" type="search" name="q" value="{{ query }}" maxlength="120" placeholder="Subject, contact, or customer">
+    <label for="enquiry-status">Status</label>
+    <select id="enquiry-status" name="status"><option value="">All statuses</option>{% for value,label in status_choices %}<option value="{{ value }}" {% if status_filter == value %}selected{% endif %}>{{ label }}</option>{% endfor %}</select>
+    <button class="button secondary" type="submit">Filter</button>
+  </form>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>Enquiry</th><th>Customer or contact</th><th>Priority</th><th>Status</th><th>Received</th></tr></thead>
+      <tbody>
+      {% for enquiry in enquiries %}
+        <tr>
+          <td><a href="{% url 'enquiry_detail' enquiry_id=enquiry.pk %}"><strong>{{ enquiry.subject }}</strong></a></td>
+          <td>{% if enquiry.customer %}{{ enquiry.customer.name }}{% else %}{{ enquiry.contact_name }}{% endif %}</td>
+          <td>{{ enquiry.get_priority_display }}</td>
+          <td>{{ enquiry.get_status_display }}</td>
+          <td>{{ enquiry.created_at|date:"j M Y, H:i" }}</td>
+        </tr>
+      {% empty %}<tr><td colspan="5">No enquiries match these filters.</td></tr>{% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% if page_obj.paginator.num_pages > 1 %}
+    <nav class="pagination" aria-label="Enquiry result pages">
+      {% if page_obj.has_previous %}
+        <form method="post" action="{% url 'enquiry_list' %}">{% csrf_token %}<input type="hidden" name="q" value="{{ query }}"><input type="hidden" name="status" value="{{ status_filter }}"><input type="hidden" name="page" value="{{ page_obj.previous_page_number }}"><button class="button secondary" type="submit">Previous</button></form>
+      {% endif %}
+      <span>Page {{ page_obj.number }} of {{ page_obj.paginator.num_pages }}</span>
+      {% if page_obj.has_next %}
+        <form method="post" action="{% url 'enquiry_list' %}">{% csrf_token %}<input type="hidden" name="q" value="{{ query }}"><input type="hidden" name="status" value="{{ status_filter }}"><input type="hidden" name="page" value="{{ page_obj.next_page_number }}"><button class="button secondary" type="submit">Next</button></form>
+      {% endif %}
+    </nav>
+  {% endif %}
+</section>
+{% endblock %}

@@ -1,0 +1,7 @@
+# 0019 — Verify account email changes
+
+- Status: accepted for the functional application; production feature remains disabled until an approved email transport is configured.
+- Context: accounts use email addresses as usernames for sign-in. Allowing a direct edit could strand a user or let an unverified address take over account recovery and invitations.
+- Decision: require an authenticated request, the current password, a distinct unused email address, and an emailed high-entropy one-time confirmation token. Store only an HMAC token hash. A GET link visit is read-only; a deliberate POST performs an atomic locked recheck, updates username and email together, and consumes the token. Expiry is 30 minutes. Request attempts use the existing transactional HMAC-keyed email/IP throttles. Responses avoid caching and referrers. Delivery errors log only their exception class.
+- Configuration: local development enables the flow for test convenience. Production requires `DJANGO_ACCOUNT_EMAIL_CHANGE_ENABLED=1` plus the same explicitly configured delivery-capable email backend and sender prerequisites as other account email features. No provider is selected or contacted by this change.
+- Limits: delivery is synchronous and is not a durable outbox. The operation is only tested against Django's in-memory email backend; hosted delivery, ingress URL redaction, and account recovery effects must be validated with the chosen provider and deployment configuration.

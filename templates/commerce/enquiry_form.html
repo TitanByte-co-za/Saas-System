@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}New customer enquiry · StockSystem{% endblock %}
+{% block content %}
+<header class="page-header"><div><p class="eyebrow">SALES</p><h1>Record a customer enquiry</h1><p>Keep the request and next step in the workspace. No message is sent automatically.</p></div></header>
+<section class="panel form-panel narrow">
+  <form method="post">
+    {% csrf_token %}
+    {% if form.non_field_errors %}<div class="form-errors" role="alert">{{ form.non_field_errors }}</div>{% endif %}
+    {% for field in form %}
+      <div class="field"><label for="{{ field.id_for_label }}">{{ field.label }}</label>{{ field }}{% if field.help_text %}<small>{{ field.help_text }}</small>{% endif %}{{ field.errors }}</div>
+    {% endfor %}
+    <div class="form-actions"><button class="button" type="submit">Save enquiry</button><a href="{% url 'enquiry_list' %}">Cancel</a></div>
+  </form>
+</section>
+{% endblock %}

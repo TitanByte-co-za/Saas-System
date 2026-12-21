@@ -6,7 +6,7 @@
   <div>
     <p class="eyebrow">STOCK CONTROL · {{ stocktake.location.name }}</p>
     <h1>Stocktake #{{ stocktake.pk }}</h1>
-    <p class="muted">{{ counted }} of {{ lines|length }} products counted. Posting records variances in the audited stock ledger.</p>
+    <p class="muted">{{ counted }} of {{ lines|length }} products counted. Posting records variances in the audited stock ledger.{% if cycle %} This take is part of <a href="{% url 'stocktake_cycle_detail' cycle.pk %}">{{ cycle.name }}</a>; locations post independently.{% endif %}</p>
   </div>
   <span class="status">{{ stocktake.get_status_display }}</span>
 </header>

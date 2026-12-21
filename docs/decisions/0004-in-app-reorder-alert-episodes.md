@@ -19,7 +19,7 @@ Reorder rules already compute projected inventory as on-hand less open reservati
 
 ## Consequences
 
-Customers see current low-stock notices on page visits, and acknowledgement/recovery state persists across sessions. Notice detection is not scheduled and does not run while nobody opens the dashboard or replenishment page. Stock may change immediately after reconciliation; the next visit refreshes the notice state. Future scheduled delivery needs a hosting and notification decision.
+Customers see current low-stock notices when they open Replenishment, and acknowledgement/recovery state persists across sessions. The dashboard shows existing episodes and live recommendations read-only. Notice detection is not scheduled and does not run while nobody opens Replenishment or an operator does not run the `reconcile_reorder_alerts` command. Stock may change immediately after reconciliation; the next run refreshes the notice state. Future recurring operation needs an affordable host scheduler; outbound notification delivery needs a separate provider and privacy decision.
 
 ## Validation
 

@@ -7,9 +7,15 @@ from django.utils.text import get_valid_filename
 from django.views.decorators.http import require_GET, require_http_methods, require_POST
 from accounts.services import WRITE_ROLES, membership_required
 from catalog.models import Product
-from .forms import ImportRowCorrectionForm, ImportUploadForm
-from .models import ImportBatch, ImportRow
+from .forms import (ImportRowCorrectionForm, ImportUploadForm,
+                    QuoteHistoryImportConfirmForm, QuoteHistoryImportUploadForm,
+                    SalesOrderImportConfirmForm, SalesOrderImportUploadForm)
+from .models import ImportBatch, ImportRow, QuoteHistoryImportBatch, SalesOrderImportBatch
 from .services import ImportValidationError, commit_import, correct_import_row, csv_safe, preview_import, revalidate_import_batch, use_existing_import_product
+from .models import PurchaseOrderImportBatch
+from .purchase_order_import import PurchaseOrderImportError, stage_purchase_order_import, commit_purchase_order_import
+from .quote_history import QuoteHistoryImportError, stage_quote_history_import, commit_quote_history_import
+from .sales_order_import import SalesOrderImportError, stage_sales_order_import, commit_sales_order_import
 
 @membership_required(WRITE_ROLES)
 @require_http_methods(["GET", "POST"])
@@ -152,3 +158,136 @@ def import_template(request):
     response["Content-Disposition"] = 'attachment; filename="stocksystem-import-template.csv"'
     response["X-Content-Type-Options"] = "nosniff"
     return response
+
+@membership_required(WRITE_ROLES)
+@require_http_methods(["GET", "POST"])
+def purchase_order_import_upload(request):
+    error = ""
+    if request.method == "POST":
+        uploaded = request.FILES.get("file")
+        if not uploaded:
+            error = "Choose a commercial purchase order CSV export."
+        else:
+            try:
+                batch = stage_purchase_order_import(organization=request.membership.organization, actor=request.user, uploaded_file=uploaded)
+            except PurchaseOrderImportError as exc:
+                error = str(exc)
+            else:
+                return redirect("purchase_order_import_detail", batch_id=batch.pk)
+    batches = PurchaseOrderImportBatch.objects.filter(organization=request.membership.organization)[:10]
+    return render(request, "imports/purchase_order_upload.html", {"error": error, "batches": batches})
+
+@membership_required()
+@require_GET
+def purchase_order_import_detail(request, batch_id):
+    batch = get_object_or_404(PurchaseOrderImportBatch, organization=request.membership.organization, pk=batch_id)
+    return render(request, "imports/purchase_order_detail.html", {"batch": batch})
+
+@membership_required(WRITE_ROLES)
+@require_POST
+def purchase_order_import_commit(request, batch_id):
+    get_object_or_404(PurchaseOrderImportBatch, organization=request.membership.organization, pk=batch_id)
+    try:
+        batch, created = commit_purchase_order_import(organization=request.membership.organization, actor=request.user, batch_id=batch_id)
+    except PurchaseOrderImportError as exc:
+        messages.error(request, str(exc))
+    else:
+        messages.success(request, "Draft purchase orders created. They have no inbound or stock effect until approved." if created else "This import was already completed; no duplicate orders were created.")
+    return redirect("purchase_order_import_detail", batch_id=batch_id)
+
+
+@membership_required(WRITE_ROLES)
+@require_http_methods(["GET", "POST"])
+def quote_history_import_upload(request):
+    form = QuoteHistoryImportUploadForm(request.POST or None, request.FILES or None)
+    if request.method == "POST" and form.is_valid():
+        try:
+            batch = stage_quote_history_import(
+                organization=request.membership.organization, actor=request.user,
+                uploaded_file=form.cleaned_data["file"],
+                source_workspace_key=form.cleaned_data["source_workspace_key"],
+            )
+        except QuoteHistoryImportError as error:
+            form.add_error("file", str(error))
+        else:
+            return redirect("quote_history_import_detail", batch_id=batch.pk)
+    batches = QuoteHistoryImportBatch.objects.filter(organization=request.membership.organization)[:10]
+    return render(request, "imports/quote_history_upload.html", {"form": form, "batches": batches})
+
+
+@membership_required()
+@require_GET
+def quote_history_import_detail(request, batch_id):
+    batch = get_object_or_404(
+        QuoteHistoryImportBatch, organization=request.membership.organization, pk=batch_id,
+    )
+    confirm_form = QuoteHistoryImportConfirmForm()
+    return render(request, "imports/quote_history_detail.html", {"batch": batch, "confirm_form": confirm_form})
+
+
+@membership_required(WRITE_ROLES)
+@require_POST
+def quote_history_import_commit(request, batch_id):
+    form = QuoteHistoryImportConfirmForm(request.POST)
+    if not form.is_valid():
+        messages.error(request, "Confirm source authority before committing the quotation history import.")
+        return redirect("quote_history_import_detail", batch_id=batch_id)
+    try:
+        batch, created = commit_quote_history_import(
+            organization=request.membership.organization, actor=request.user,
+            batch_id=batch_id, source_confirmed=form.cleaned_data["confirm_source"],
+        )
+    except QuoteHistoryImportError as error:
+        messages.error(request, str(error))
+    else:
+        messages.success(request, "Quotation history imported. No stock, order, or message was created." if created
+            else "This quotation import was already completed; no duplicates were added.")
+    return redirect("quote_history_import_detail", batch_id=batch_id)
+
+
+@membership_required(WRITE_ROLES)
+@require_http_methods(["GET", "POST"])
+def sales_order_import_upload(request):
+    form = SalesOrderImportUploadForm(request.POST or None, request.FILES or None)
+    if request.method == "POST" and form.is_valid():
+        try:
+            batch = stage_sales_order_import(
+                organization=request.membership.organization, actor=request.user,
+                uploaded_file=form.cleaned_data["file"],
+                source_workspace_key=form.cleaned_data["source_workspace_key"],
+            )
+        except SalesOrderImportError as error:
+            form.add_error("file", str(error))
+        else:
+            return redirect("sales_order_import_detail", batch_id=batch.pk)
+    batches = SalesOrderImportBatch.objects.filter(organization=request.membership.organization)[:10]
+    return render(request, "imports/sales_order_upload.html", {"form": form, "batches": batches})
+
+
+@membership_required()
+@require_GET
+def sales_order_import_detail(request, batch_id):
+    batch = get_object_or_404(SalesOrderImportBatch, organization=request.membership.organization, pk=batch_id)
+    return render(request, "imports/sales_order_detail.html", {
+        "batch": batch, "confirm_form": SalesOrderImportConfirmForm(),
+    })
+
+
+@membership_required(WRITE_ROLES)
+@require_POST
+def sales_order_import_commit(request, batch_id):
+    form = SalesOrderImportConfirmForm(request.POST)
+    if not form.is_valid():
+        messages.error(request, "Confirm source authority before committing the sales-order migration.")
+        return redirect("sales_order_import_detail", batch_id=batch_id)
+    try:
+        batch, created = commit_sales_order_import(
+            organization=request.membership.organization, actor=request.user,
+            batch_id=batch_id, source_confirmed=form.cleaned_data["confirm_source"],
+        )
+    except SalesOrderImportError as error:
+        messages.error(request, str(error))
+    else:
+        messages.success(request, "Imported orders are drafts with no stock reservations. Review and activate each order separately." if created
+            else "This sales-order import was already completed; no duplicates were added.")
+    return redirect("sales_order_import_detail", batch_id=batch_id)

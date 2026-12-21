@@ -1,0 +1,35 @@
+{% extends "admin/base_site.html" %}
+{% block title %}Subscription provisioning · TitanByte{% endblock %}
+{% block content %}
+<h1>Provider-neutral subscription provisioning</h1>
+<p>This superuser-only screen records a configured subscription state and updates module entitlements. It does not connect to a provider, send a payment request, collect payment, or make a charge.</p>
+{% if messages %}<ul class="messagelist">{% for message in messages %}<li class="{{ message.tags }}">{{ message }}</li>{% endfor %}</ul>{% endif %}
+<section class="module">
+  <h2>Start or update a workspace subscription</h2>
+  {% if organizations and plans %}
+  <form method="post">{% csrf_token %}
+    <fieldset class="module aligned">
+      <div class="form-row"><label for="organization_id">Workspace</label><select id="organization_id" name="organization_id" required>{% for organization in organizations %}<option value="{{ organization.pk }}">{{ organization.name }}</option>{% endfor %}</select></div>
+      <div class="form-row"><label for="plan_code">Plan</label><select id="plan_code" name="plan_code" required>{% for plan in plans %}<option value="{{ plan.code }}">{{ plan.name }} · {{ plan.trial_days }} trial day(s) · modules {{ plan.module_codes|join:", " }}</option>{% endfor %}</select></div>
+      <div class="form-row"><label for="action">Action</label><select id="action" name="action" required>
+        <option value="start">Start pending subscription or configured trial</option>
+        <option value="activate">Manually activate current subscription</option>
+        <option value="renew">Confirm a new period in test/provisioned state</option>
+        <option value="payment_failed">Record payment failure state (no payment is attempted)</option>
+        <option value="switch_plan">Switch current subscription to selected plan</option>
+        <option value="cancel_at_period_end">Schedule cancellation at period end</option>
+        <option value="resume">Resume a scheduled cancellation</option>
+        <option value="cancel_now">Cancel the current subscription now</option>
+      </select></div>
+    </fieldset>
+    <input type="hidden" name="idempotency_key" value="{{ idempotency_key }}">
+    <div class="submit-row"><button type="submit" class="default">Record provisioning action</button></div>
+  </form>
+  {% else %}<p>Configure at least one active plan in the Django admin before provisioning subscriptions.</p>{% endif %}
+</section>
+<section class="module"><h2>Recent subscription state</h2>
+  {% if subscriptions %}<div class="results"><table id="result_list"><thead><tr><th>Workspace</th><th>Plan</th><th>Status</th><th>Period end</th><th>Grace end</th><th>Cancellation</th></tr></thead><tbody>
+  {% for subscription in subscriptions %}<tr><td>{{ subscription.organization.name }}</td><td>{{ subscription.plan.name }}</td><td>{{ subscription.get_status_display }}</td><td>{{ subscription.current_period_ends_at|default:"—" }}</td><td>{{ subscription.grace_ends_at|default:"—" }}</td><td>{% if subscription.cancel_at_period_end %}At period end{% else %}No{% endif %}</td></tr>{% endfor %}
+  </tbody></table></div>{% else %}<p>No subscription records.</p>{% endif %}
+</section>
+{% endblock %}

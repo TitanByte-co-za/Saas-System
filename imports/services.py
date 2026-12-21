@@ -23,7 +23,9 @@ from .models import ImportBatch, ImportRow
 
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 MAX_XLSX_UNCOMPRESSED_BYTES = 25 * 1024 * 1024
-MAX_ROWS = 500
+# A 5 MB file bound and bounded XLSX expansion keep this useful for ordinary
+# catalogue migrations without accepting unbounded request or transaction work.
+MAX_ROWS = 5000
 MAX_COLUMNS = 40
 MAX_INPUT_ROWS = MAX_ROWS + 1
 REQUIRED_FIELDS = {"product_name", "category"}
@@ -468,7 +470,7 @@ def commit_import(*, organization, actor, batch_id):
         raise ImportValidationError("Resolve all row errors in a new preview before committing.")
     from catalog.services import create_product
     from inventory.models import StockTransaction
-    from inventory.services import apply_stock_transaction
+    from inventory.services import apply_stock_transaction, StockError
 
     category_ids = {row.data.get("category_id") for row in rows}
     location_ids = {row.data.get("location_id") for row in rows if row.data.get("location_id")}
@@ -511,7 +513,12 @@ def commit_import(*, organization, actor, batch_id):
             if quantity > 0 and location is None:
                 raise ImportValidationError("A stock location changed after preview. Upload the file again for a fresh preview.")
             if quantity > 0:
-                apply_stock_transaction(organization=organization, actor=actor, product_id=product.pk, kind=StockTransaction.Kind.RECEIVE, changes=[(location, quantity)], reason=f"Opening stock import: {batch.original_filename}"[:240], idempotency_key=uuid.uuid5(batch.pk, str(row.row_number)))
+                try:
+                    apply_stock_transaction(organization=organization, actor=actor, product_id=product.pk, kind=StockTransaction.Kind.RECEIVE, changes=[(location, quantity)], reason=f"Opening stock import: {batch.original_filename}"[:240], idempotency_key=uuid.uuid5(batch.pk, str(row.row_number)), expected_unit=data["unit"])
+                except StockError as error:
+                    if "unit changed" in str(error):
+                        raise ImportValidationError("The matched product's unit changed after review. Refresh the import preview and confirm its unit before applying opening stock.") from error
+                    raise
         if data.get("resolution")=="existing_opening_stock_and_supplier_codes":
             _apply_supplier_codes_to_existing_import_product(organization=organization,product_id=product.pk,
                 supplier_codes=data.get("supplier_codes",[]))

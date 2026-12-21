@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% block title %}Verify email · StockSystem{% endblock %}
+{% block content %}
+<section class="auth-card">
+  <p class="eyebrow">ACCOUNT SETUP</p>
+  {% if valid_verification %}
+    <h1>Verify your email</h1>
+    <p class="muted">Confirm this address to create your TitanByte workspace{% if organization_name %} for {{ organization_name }}{% endif %}.</p>
+    <p>Opening this link does not create the account. Continue below to confirm.</p>
+    <form method="post">{% csrf_token %}<button class="button full-width" type="submit">Verify email and create workspace</button></form>
+  {% else %}
+    <h1>Verification link unavailable</h1>
+    <p class="muted">This link is invalid, expired, or already used. Start a new registration to continue.</p>
+    <a class="button full-width" href="{% url 'signup' %}">Create a workspace</a>
+  {% endif %}
+</section>
+{% endblock %}

@@ -1,0 +1,8 @@
+Hello {{ user.first_name|default:user.username }},
+
+A request was made to change the sign-in email on your TitanByte StockSystem account.
+Confirm the change using this link within 30 minutes:
+
+{{ url }}
+
+If you did not request this, you can ignore this message. Your account email will not change unless the link is confirmed.

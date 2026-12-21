@@ -1,5 +1,5 @@
 from django.conf import settings
-from django.db import models
+from django.db import models, transaction
 from django.db.models import Q
 from accounts.models import Organization
 from catalog.models import Product, StockLocation
@@ -90,6 +90,21 @@ class ReorderRule(models.Model):
             models.CheckConstraint(condition=Q(target_level__gt=models.F("reorder_point")), name="reorder_target_above_point"),
         ]
 
+    @transaction.atomic
+    def save(self, *args, **kwargs):
+        # Rule quantities are expressed in the product's unit. Existing rule
+        # writers lock the rule before the product; keep that order here so an
+        # assisted PO and a rule edit cannot form a rule/product lock cycle.
+        product_ids={self.product_id} if self.product_id else set()
+        if self.pk:
+            existing=type(self).objects.select_for_update(of=("self",)).filter(pk=self.pk).first()
+            if existing and existing.product_id:
+                product_ids.add(existing.product_id)
+        if product_ids:
+            from catalog.services import lock_products_for_quantity_history
+            lock_products_for_quantity_history(organization=self.organization,product_ids=product_ids)
+        return super().save(*args, **kwargs)
+
 class ReorderAlert(models.Model):
     class Status(models.TextChoices):
         ACTIVE = "active", "Needs attention"
@@ -108,12 +123,22 @@ class ReorderAlert(models.Model):
         ordering = ("status", "-updated_at")
         constraints = [models.UniqueConstraint(fields=("rule",), condition=Q(status__in=("active", "acknowledged")), name="unique_open_reorder_alert_per_rule")]
 
+class StocktakeCycle(models.Model):
+    """A coordinated count round whose locations remain independently postable."""
+    organization=models.ForeignKey(Organization,on_delete=models.CASCADE,related_name="stocktake_cycles")
+    name=models.CharField(max_length=120)
+    created_by=models.ForeignKey(settings.AUTH_USER_MODEL,on_delete=models.PROTECT,related_name="stocktake_cycles_created")
+    created_at=models.DateTimeField(auto_now_add=True)
+    class Meta:
+        ordering=("-created_at","-pk")
+
 class Stocktake(models.Model):
     class Status(models.TextChoices):
         OPEN = "open", "Open"
         POSTED = "posted", "Posted"
         CANCELLED = "cancelled", "Cancelled"
     organization = models.ForeignKey(Organization, on_delete=models.CASCADE, related_name="stocktakes")
+    cycle = models.ForeignKey(StocktakeCycle,on_delete=models.SET_NULL,null=True,blank=True,related_name="stocktakes")
     location = models.ForeignKey(StockLocation, on_delete=models.PROTECT, related_name="stocktakes")
     status = models.CharField(max_length=12, choices=Status.choices, default=Status.OPEN)
     created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="stocktakes_created")

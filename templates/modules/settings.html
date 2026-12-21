@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% block title %}Modules · TitanByte{% endblock %}
+{% block content %}
+<header class="page-header">
+  <div><p class="eyebrow">Workspace configuration</p><h1>Modules</h1><p>Turn optional workspace areas on or off. Existing workspaces keep their current access until an owner changes a setting.</p></div>
+  <a class="button secondary" href="{% url 'dashboard' %}">Return to workspace</a>
+</header>
+<section class="panel">
+  <p>Module availability is controlled per workspace. A disabled module hides its navigation and blocks its routes. Required modules must stay enabled while a dependent module is active.</p>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Module</th><th>Required modules</th><th>Access</th><th>Status</th><th>Action</th></tr></thead>
+    <tbody>
+      {% for row in module_states %}
+      <tr>
+        <td><strong>{{ row.definition.name }}</strong><br><small>{{ row.definition.description }}</small></td>
+        <td>{% if row.dependency_names %}{% for name in row.dependency_names %}{{ name }}{% if not forloop.last %}, {% endif %}{% endfor %}{% else %}—{% endif %}</td>
+        <td>{% if row.entitled %}Included{% else %}Unavailable{% endif %}</td>
+        <td>{% if row.definition.core %}<span class="tag">Core · always on</span>{% elif row.enabled %}<span class="tag">Enabled</span>{% else %}<span class="tag">Disabled</span>{% endif %}</td>
+        <td>
+          {% if not row.definition.core and row.entitled %}
+          <form method="post">{% csrf_token %}<input type="hidden" name="module_code" value="{{ row.definition.code }}"><input type="hidden" name="enabled" value="{% if row.enabled %}false{% else %}true{% endif %}"><button class="button {% if row.enabled %}secondary{% endif %}" type="submit">{% if row.enabled %}Disable{% else %}Enable{% endif %} {{ row.definition.name }}</button></form>
+          {% elif not row.definition.core %}<span class="muted">Not included</span>{% else %}<span class="muted">Required</span>{% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table></div>
+</section>
+<section class="panel">
+  <h2>Subscription status</h2>
+  {% if subscription %}
+  <p><strong>{{ subscription.plan.name }}</strong> · {{ subscription.get_status_display }}</p>
+  {% if subscription.trial_ends_at %}<p>Trial ends {{ subscription.trial_ends_at|date:"j M Y H:i T" }}.</p>{% endif %}
+  {% if subscription.current_period_ends_at %}<p>Current access period ends {{ subscription.current_period_ends_at|date:"j M Y H:i T" }}.</p>{% endif %}
+  {% if subscription.grace_ends_at %}<p>Grace period ends {{ subscription.grace_ends_at|date:"j M Y H:i T" }}.</p>{% endif %}
+  {% if subscription.cancel_at_period_end %}<p>Cancellation is scheduled at the end of the current period.</p>{% endif %}
+  {% else %}<p>No subscription has been provisioned for this workspace.</p>{% endif %}
+  <p class="muted">This is a read-only status. TitanByte does not connect to a payment provider or process charges.</p>
+</section>
+{% endblock %}

@@ -2,6 +2,9 @@
 {% block title %}Import & export · StockSystem{% endblock %}
 {% block content %}
 <div class="page-heading"><div><p class="eyebrow">DATA PORTABILITY</p><h1>Import & export</h1><p class="muted">Preview products and opening stock before committing.</p></div><a class="button secondary" href="{% url 'export_products' %}">Export products CSV</a></div>
+<section class="panel"><h2>Migrate draft purchase orders</h2><p class="muted">Bring over complete, unreceived draft purchase orders from a commercial export. They stay drafts until a manager approves them.</p><a class="button secondary" href="{% url 'purchase_order_import_upload' %}">Preview purchase order migration</a></section>
+<section class="panel"><h2>Migrate quotation history</h2><p class="muted">Import saved quotations from a StockSystem commercial export. Statuses and creation dates are retained; imports do not create orders, reserve stock, or send messages.</p><a class="button secondary" href="{% url 'quote_history_import_upload' %}">Preview quotation history migration</a></section>
+<section class="panel"><h2>Migrate unfulfilled sales orders</h2><p class="muted">Open orders and previously imported drafts require explicit zero dispatched quantity and complete dispatch history. Imports become non-reserving drafts; a manager reviews stock availability before activation.</p><a class="button secondary" href="{% url 'sales_order_import_upload' %}">Preview sales-order migration</a></section>
 <section class="panel narrow">
   <h2>Preview an import</h2>
   <p>Upload a UTF-8 CSV or XLSX file, up to 5 MB and 500 data rows. Required product fields are product name and category. Optional fields include stock codes, supplier references, unit, description, archived status, location code and opening quantity. Supplier references use the exported JSON format and must match active suppliers already in this workspace.</p>

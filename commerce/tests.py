@@ -10,7 +10,8 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
 from django.test import Client, TestCase, TransactionTestCase, skipUnlessDBFeature
 from django.urls import reverse
-from django.db import connections, IntegrityError, transaction
+from django.db import connections, IntegrityError, transaction, close_old_connections
+from django.db.models import Sum
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier, Event
 from time import monotonic, sleep
@@ -19,10 +20,12 @@ from catalog.models import Category, Product, ProductCode, StockLocation
 from catalog.services import create_product
 from inventory.models import StockBalance, StockMovement, StockReservation
 from inventory.services import InsufficientStock, apply_stock_transaction
-from .models import Party, PartyImportBatch, ProductSupplierPreference, SupplierProductCode, PurchaseOrder, PurchaseOrderLine, Quote, SalesOrder, SalesOrderLine, SalesReturn
+from .models import Party, PartyImportBatch, ProductSupplierPreference, SupplierProductCode, PurchaseOrder, PurchaseOrderLine, Quote, SalesOrder, SalesOrderLine, SalesReturn, SupplierReturn, SalesEnquiry, SalesInvoice, SalesInvoiceSettings, SalesInvoiceLine, InvoicePaymentRecord
 from .services import (CommerceError, approve_purchase_order, cancel_order, create_order,
                        dispatch_order, receive_purchase_order, create_quote, accept_quote, convert_quote_to_order,
-                       create_sales_return, approve_sales_return, reject_sales_return, create_purchase_order)
+                       create_sales_return, approve_sales_return, reject_sales_return, create_purchase_order,
+                       create_supplier_return, dispatch_supplier_return)
+from .services import create_invoice_draft, issue_sales_invoice, cancel_sales_invoice_draft, record_invoice_payment
 from .reporting import operational_report, party_directory_csv
 from .party_imports import commit_party_import, create_party_import_preview
 
@@ -41,8 +44,20 @@ class CommerceWorkflowTests(TestCase):
     def order(self,q=5):
         return create_order(organization=self.org,actor=self.user,customer=self.customer,location=self.location,lines=[(self.product.pk,str(q),"2.50")])
 
+    def test_manual_commercial_services_reject_stale_unit_snapshots(self):
+        Product.objects.filter(pk=self.product.pk).update(unit="case")
+        with self.assertRaisesMessage(CommerceError,"product's unit changed"):
+            create_quote(organization=self.org,actor=self.user,customer=self.customer,lines=[(self.product.pk,"1","2.50")],expected_units={self.product.pk:"each"})
+        with self.assertRaisesMessage(CommerceError,"product's unit changed"):
+            create_order(organization=self.org,actor=self.user,customer=self.customer,location=self.location,lines=[(self.product.pk,"1","2.50")],expected_units={self.product.pk:"each"})
+        with self.assertRaisesMessage(CommerceError,"product's unit changed"):
+            create_purchase_order(organization=self.org,actor=self.user,supplier=self.supplier,location=self.location,lines=[(self.product.pk,"1")],expected_units={self.product.pk:"each"})
+        self.assertFalse(Quote.objects.exists())
+        self.assertFalse(SalesOrder.objects.exists())
+        self.assertFalse(PurchaseOrder.objects.exists())
+
     def test_commercial_csv_exports_are_streamed_safe_tenant_scoped_and_keep_empty_documents(self):
-        from .models import Quote, QuoteLine, SalesOrderLine, PurchaseOrderLine, SalesReturnLine
+        from .models import Quote, QuoteLine, SalesOrderLine, PurchaseOrderLine, SalesReturnLine, SupplierReturn, SupplierReturnLine
         self.customer.name=" =2+2"; self.customer.save(update_fields=("name",))
         self.supplier.name="@Supplier"; self.supplier.save(update_fields=("name",))
         quote=create_quote(organization=self.org,actor=self.user,customer=self.customer,lines=[(self.product.pk,"2","12.50")])
@@ -53,6 +68,11 @@ class CommerceWorkflowTests(TestCase):
         purchase=create_purchase_order(organization=self.org,actor=self.user,supplier=self.supplier,location=self.location,lines=[(self.product.pk,"4")])
         purchase_line=purchase.lines.get(); purchase_line.description="-Purchase description"; purchase_line.save(update_fields=("description",))
         empty_purchase=PurchaseOrder.objects.create(organization=self.org,supplier=self.supplier,location=self.location,created_by=self.user)
+        supplier_return=SupplierReturn.objects.create(organization=self.org,purchase_order=purchase,idempotency_key=uuid.uuid4(),
+            request_fingerprint="c"*64,reason="Damaged delivery",created_by=self.user)
+        SupplierReturnLine.objects.create(supplier_return=supplier_return,purchase_order_line=purchase_line,quantity=Decimal("1"))
+        empty_supplier_return=SupplierReturn.objects.create(organization=self.org,purchase_order=purchase,idempotency_key=uuid.uuid4(),
+            request_fingerprint="d"*64,reason="Empty supplier return",created_by=self.user)
         dispatch_order(organization=self.org,actor=self.user,order=order,idempotency_key=uuid.uuid4(),quantities={order_line.pk:"1"})
         returned,_=create_sales_return(organization=self.org,actor=self.user,order_id=order.pk,order_line_id=order_line.pk,
             quantity="1",reason="@Return reason",idempotency_key=uuid.uuid4())
@@ -75,15 +95,21 @@ class CommerceWorkflowTests(TestCase):
         foreign_purchase=PurchaseOrder.objects.create(organization=foreign,supplier=foreign_supplier,location=foreign_location,created_by=foreign_user)
         foreign_return=SalesReturn.objects.create(organization=foreign,order=foreign_order,idempotency_key=uuid.uuid4(),
             request_fingerprint="b"*64,reason="Foreign return",created_by=foreign_user)
+        foreign_supplier_return=SupplierReturn.objects.create(organization=foreign,purchase_order=foreign_purchase,idempotency_key=uuid.uuid4(),
+            request_fingerprint="e"*64,reason="Foreign supplier return",created_by=foreign_user)
+        SupplierReturnLine.objects.create(supplier_return=foreign_supplier_return,purchase_order_line=PurchaseOrderLine.objects.create(
+            order=foreign_purchase,product=secret,quantity=Decimal("1")),quantity=Decimal("1"))
         self.client.force_login(self.user)
         cases=(
             ("quote_export",quote.pk,empty_quote.pk,"FOREIGN_CUSTOMER"),
             ("order_export",order.pk,empty_order.pk,"FOREIGN_CUSTOMER"),
             ("purchase_order_export",purchase.pk,empty_purchase.pk,"FOREIGN_SUPPLIER"),
             ("sales_return_export",returned.pk,empty_return.pk,"FOREIGN_CUSTOMER"),
+            ("supplier_return_export",supplier_return.pk,empty_supplier_return.pk,"FOREIGN_SUPPLIER"),
         )
         for list_route,export_route in (("quote_list","quote_export"),("order_list","order_export"),
-                ("purchase_order_list","purchase_order_export"),("sales_return_list","sales_return_export")):
+                ("purchase_order_list","purchase_order_export"),("sales_return_list","sales_return_export"),
+                ("supplier_return_list","supplier_return_export")):
             self.assertContains(self.client.get(reverse(list_route)),reverse(export_route))
         for route,expected_id,empty_id,foreign_name in cases:
             with self.subTest(route=route):
@@ -110,6 +136,10 @@ class CommerceWorkflowTests(TestCase):
         self.assertIn("No purchase order unit price is stored.",po_csv)
         return_csv=b"".join(self.client.get(reverse("sales_return_export")).streaming_content).decode("utf-8")
         self.assertIn("'@Return reason",return_csv)
+        supplier_return_csv=b"".join(self.client.get(reverse("supplier_return_export")).streaming_content).decode("utf-8")
+        self.assertIn("Damaged delivery",supplier_return_csv)
+        self.assertIn("No supplier credit, refund, currency, or tax amount is stored.",supplier_return_csv)
+        self.assertNotIn("FOREIGN",supplier_return_csv)
 
     def test_supplier_product_code_management_is_tenant_role_and_supplier_scoped(self):
         from django.core.exceptions import ValidationError
@@ -369,6 +399,9 @@ class CommerceWorkflowTests(TestCase):
         dispatch_order(organization=self.org,actor=self.user,order=order,idempotency_key=uuid.uuid4(),quantities={line.pk:"1.250"})
         dispatch=DispatchRequest.objects.get(organization=self.org,sales_order=order)
         dispatch_line=DispatchLine.objects.get(dispatch_request=dispatch)
+        snapshot_only=DispatchRequest.objects.create(organization=self.org,idempotency_key=uuid.uuid4(),
+            fingerprint="b"*64,customer_name_snapshot="Legacy walk-in customer",
+            location_name_snapshot="Counter",location_code_snapshot="COUNTER",created_by=self.user)
 
         foreign=Organization.objects.create(name="Delivery CSV foreign org")
         foreign_user=User.objects.create_user(username="delivery-csv-foreign",password="test-pass-12345")
@@ -389,8 +422,9 @@ class CommerceWorkflowTests(TestCase):
         self.assertEqual(response["Cache-Control"],"private, no-store")
         raw=b"".join(response.streaming_content).decode("utf-8")
         rows=list(csv.DictReader(io.StringIO(raw)))
-        self.assertEqual(len(rows),1)
-        row=rows[0]
+        self.assertEqual(len(rows),2)
+        row=next(item for item in rows if item["record_id"]==str(dispatch.pk))
+        legacy_row=next(item for item in rows if item["record_id"]==str(snapshot_only.pk))
         self.assertEqual(row["record_type"],"deliveries")
         self.assertEqual(row["record_id"],str(dispatch.pk))
         self.assertEqual(row["line_id"],str(dispatch_line.pk))
@@ -401,6 +435,9 @@ class CommerceWorkflowTests(TestCase):
         self.assertEqual(row["product_description"],"'=Packed description")
         self.assertEqual(row["quantity"],"1.250")
         self.assertIn("No price, currency, tax, or payment amount is stored.",row["price_note"])
+        self.assertEqual(legacy_row["party_name"],"Legacy walk-in customer")
+        self.assertEqual(legacy_row["location_name"],"Counter")
+        self.assertEqual(legacy_row["related_record_id"],"")
         self.assertNotIn("Private delivery",raw)
         self.assertContains(self.client.get(reverse("order_list")),reverse("delivery_note_export"))
 
@@ -459,8 +496,8 @@ class CommerceWorkflowTests(TestCase):
         self.assertEqual(StockReservation.objects.filter(organization=self.org).count(),2)
 
         copied={"copy_from":str(source.pk),"customer":str(self.customer.pk),"location":str(self.location.pk),
-            "product":str(self.product.pk),"quantity":"9","unit_price":"4.25",
-            "product_2":str(second.pk),"quantity_2":"1","unit_price_2":"8.50"}
+            "product":str(self.product.pk),"expected_unit":"each","quantity":"9","unit_price":"4.25",
+            "product_2":str(second.pk),"expected_unit_2":"each","quantity_2":"1","unit_price_2":"8.50"}
         insufficient=self.client.post(url,copied)
         self.assertEqual(insufficient.status_code,200)
         self.assertTrue(insufficient.context["form"].non_field_errors())
@@ -543,7 +580,7 @@ class CommerceWorkflowTests(TestCase):
         cancel_order(organization=self.org,actor=self.user,order=order)
         self.assertEqual(order.stock_reservations.get().open_quantity,Decimal("0"))
         with self.assertRaises(CommerceError):
-            create_order(organization=self.org,actor=self.user,customer=self.customer,location=self.location,lines=[(self.product.pk,"1","2"),(self.product.pk,"1","3")])
+            create_order(organization=self.org,actor=self.user,customer=self.customer,location=self.location,lines=[(str(self.product.pk),"1","2"),(self.product.pk,"1","3")])
 
     def test_amounts_are_bounded_by_decimal_storage_precision(self):
         with self.assertRaises(CommerceError): self.order("1000000000000000")
@@ -744,6 +781,50 @@ class CommerceWorkflowTests(TestCase):
         foreign.force_login(other_user)
         self.assertEqual(foreign.get(reverse("sales_return_detail",args=[record.pk])).status_code,404)
 
+    def test_supplier_return_caps_to_received_amount_and_changes_stock_only_on_dispatch(self):
+        po=create_purchase_order(organization=self.org,actor=self.user,supplier=self.supplier,location=self.location,lines=[(self.product.pk,"5")])
+        po_line=po.lines.get()
+        approve_purchase_order(organization=self.org,actor=self.user,order=po)
+        receive_purchase_order(organization=self.org,actor=self.user,order=po,idempotency_key=uuid.uuid4(),quantities={po_line.pk:"3"})
+        starting=StockBalance.objects.get(product=self.product,location=self.location).on_hand
+        key=uuid.uuid4()
+        record,created=create_supplier_return(organization=self.org,actor=self.user,purchase_order_line_id=po_line.pk,quantity="2",reason="Wrong specification",idempotency_key=key)
+        self.assertTrue(created)
+        replay,replayed=create_supplier_return(organization=self.org,actor=self.user,purchase_order_line_id=po_line.pk,quantity="2",reason="Wrong specification",idempotency_key=key)
+        self.assertFalse(replayed); self.assertEqual(record.pk,replay.pk)
+        self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,starting)
+        with self.assertRaisesMessage(CommerceError,"exceeds received stock"):
+            create_supplier_return(organization=self.org,actor=self.user,purchase_order_line_id=po_line.pk,quantity="1.001",reason="Over received quantity",idempotency_key=uuid.uuid4())
+        dispatched=dispatch_supplier_return(organization=self.org,actor=self.user,return_id=record.pk)
+        self.assertEqual(dispatched.status,SupplierReturn.Status.DISPATCHED)
+        self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,starting-Decimal("2.000"))
+        self.assertEqual(record.lines.get().stock_transaction.kind,"issue")
+        with self.assertRaisesMessage(CommerceError,"Only a return awaiting dispatch"):
+            dispatch_supplier_return(organization=self.org,actor=self.user,return_id=record.pk)
+
+    def test_supplier_return_views_show_dispatch_action_and_are_tenant_scoped(self):
+        po=create_purchase_order(organization=self.org,actor=self.user,supplier=self.supplier,location=self.location,lines=[(self.product.pk,"2")])
+        po_line=po.lines.get(); approve_purchase_order(organization=self.org,actor=self.user,order=po)
+        receive_purchase_order(organization=self.org,actor=self.user,order=po,idempotency_key=uuid.uuid4(),quantities={po_line.pk:"1"})
+        record,_=create_supplier_return(organization=self.org,actor=self.user,purchase_order_line_id=po_line.pk,quantity="1",reason="Damaged",idempotency_key=uuid.uuid4())
+        from .forms import SupplierReturnForm
+        self.assertFalse(SupplierReturnForm(organization=self.org).fields["purchase_order_line"].queryset.exists())
+        staff=User.objects.create_user(username="supplier-return-staff",password="test-pass-12345")
+        Membership.objects.create(organization=self.org,user=staff,role=Membership.Role.STAFF)
+        staff_client=Client(); staff_client.force_login(staff)
+        self.assertEqual(staff_client.post(reverse("supplier_return_detail",args=[record.pk]),{"action":"dispatch"}).status_code,403)
+        self.assertEqual(SupplierReturn.objects.get(pk=record.pk).status,SupplierReturn.Status.PENDING)
+        self.client.force_login(self.user)
+        self.assertContains(self.client.get(reverse("supplier_return_list")),"aria-current=\"page\">Supplier returns")
+        self.assertContains(self.client.get(reverse("supplier_return_detail",args=[record.pk])),"Confirm physical dispatch")
+        response=self.client.post(reverse("supplier_return_detail",args=[record.pk]),{"action":"dispatch"})
+        self.assertEqual(response.status_code,302)
+        other=Organization.objects.create(name="Other supplier returns")
+        other_user=User.objects.create_user(username="supplier-return-other",password="test-pass-12345")
+        Membership.objects.create(user=other_user,organization=other,role=Membership.Role.OWNER)
+        foreign=Client(); foreign.force_login(other_user)
+        self.assertEqual(foreign.get(reverse("supplier_return_detail",args=[record.pk])).status_code,404)
+
     def test_cross_tenant_customer_and_member_are_denied(self):
         foreign=Party.objects.create(organization=Organization.objects.create(name="Foreign"),kind=Party.Kind.CUSTOMER,name="Foreign")
         with self.assertRaises(CommerceError):
@@ -827,7 +908,7 @@ class CommerceWorkflowTests(TestCase):
         response=self.client.post("/commerce/customers/new/",{"name":"Web Customer","email":"buyer@example.com","phone":"123"})
         self.assertEqual(response.status_code,302)
         customer=Party.objects.get(name="Web Customer",organization=self.org)
-        response=self.client.post("/commerce/orders/new/",{"customer":customer.pk,"location":self.location.pk,"product":self.product.pk,"quantity":"1","unit_price":"4.25"})
+        response=self.client.post("/commerce/orders/new/",{"customer":customer.pk,"location":self.location.pk,"product":self.product.pk,"expected_unit":"each","quantity":"1","unit_price":"4.25"})
         self.assertEqual(response.status_code,302)
         order=SalesOrder.objects.get(customer=customer)
         self.assertEqual(order.stock_reservations.get().open_quantity,Decimal("1"))
@@ -837,11 +918,11 @@ class CommerceWorkflowTests(TestCase):
     def test_quote_and_purchase_forms_accept_multiple_distinct_lines(self):
         second=create_product(organization=self.org,actor=self.user,category=self.product.category,name="Pump")
         self.client.force_login(self.user)
-        response=self.client.post("/commerce/quotes/new/",{"customer":self.customer.pk,"product":self.product.pk,"quantity":"2","unit_price":"3.25","product_2":second.pk,"quantity_2":"4","unit_price_2":"7.50"})
+        response=self.client.post("/commerce/quotes/new/",{"customer":self.customer.pk,"product":self.product.pk,"expected_unit":"each","quantity":"2","unit_price":"3.25","product_2":second.pk,"expected_unit_2":"each","quantity_2":"4","unit_price_2":"7.50"})
         self.assertEqual(response.status_code,302)
         quote=Quote.objects.get(customer=self.customer)
         self.assertEqual(quote.lines.count(),2)
-        response=self.client.post("/commerce/purchases/new/",{"supplier":self.supplier.pk,"location":self.location.pk,"product":self.product.pk,"quantity":"3","product_2":second.pk,"quantity_2":"6"})
+        response=self.client.post("/commerce/purchases/new/",{"supplier":self.supplier.pk,"location":self.location.pk,"product":self.product.pk,"expected_unit":"each","quantity":"3","product_2":second.pk,"expected_unit_2":"each","quantity_2":"6"})
         self.assertEqual(response.status_code,302)
         po=PurchaseOrder.objects.get(supplier=self.supplier)
         self.assertEqual(po.lines.count(),2)
@@ -852,7 +933,7 @@ class CommerceWorkflowTests(TestCase):
         response=self.client.post("/commerce/suppliers/new/",{"name":"Local Parts","email":"orders@local.test","phone":"123"})
         self.assertEqual(response.status_code,302)
         supplier=Party.objects.get(organization=self.org,kind=Party.Kind.SUPPLIER,name="Local Parts")
-        response=self.client.post("/commerce/purchases/new/",{"supplier":supplier.pk,"location":self.location.pk,"product":self.product.pk,"quantity":"3"})
+        response=self.client.post("/commerce/purchases/new/",{"supplier":supplier.pk,"location":self.location.pk,"product":self.product.pk,"expected_unit":"each","quantity":"3"})
         self.assertEqual(response.status_code,302)
         po=PurchaseOrder.objects.get(supplier=supplier)
         line=po.lines.get()
@@ -1021,7 +1102,7 @@ class CommerceWorkflowTests(TestCase):
         self.assertEqual(response.context["form"]["quantity"].value(),suggestion["suggested_quantity"])
         self.assertEqual(response.context["form"]["supplier"].value(),self.supplier.pk)
         response=self.client.post(reverse("purchase_order_create"),{
-            "supplier":self.supplier.pk,"location":self.location.pk,"product":self.product.pk,
+            "supplier":self.supplier.pk,"location":self.location.pk,"product":self.product.pk,"expected_unit":"each",
             "quantity":str(suggestion["suggested_quantity"]),"suggestion_token":suggestion["suggestion_token"],
         })
         self.assertEqual(response.status_code,302)
@@ -1030,6 +1111,9 @@ class CommerceWorkflowTests(TestCase):
         self.assertEqual(line.suggested_quantity,suggestion["suggested_quantity"])
         self.assertEqual(line.suggested_position,suggestion["inventory_position"])
         self.assertEqual(line.order.status,PurchaseOrder.Status.DRAFT)
+        with self.assertRaisesMessage(CommerceError,"already in a draft purchase order"):
+            create_purchase_order(organization=self.org,actor=self.user,supplier=self.supplier,location=self.location,
+                lines=[(self.product.pk,suggestion["suggested_quantity"])],suggestion_token=suggestion["suggestion_token"])
 
     def test_selected_reorder_suggestions_prefill_one_multi_line_draft(self):
         from inventory.models import ReorderRule
@@ -1053,8 +1137,8 @@ class CommerceWorkflowTests(TestCase):
         self.assertEqual(response.context["form"]["quantity"].value(),suggestions[0]["suggested_quantity"])
         response=self.client.post(reverse("purchase_order_create"),{
             "supplier":self.supplier.pk,"location":self.location.pk,
-            "product":self.product.pk,"quantity":str(suggestions[0]["suggested_quantity"]),
-            "product_2":other_product.pk,"quantity_2":str(suggestions[1]["suggested_quantity"]),
+            "product":self.product.pk,"expected_unit":"each","quantity":str(suggestions[0]["suggested_quantity"]),
+            "product_2":other_product.pk,"expected_unit_2":"each","quantity_2":str(suggestions[1]["suggested_quantity"]),
             "suggestion_token":token,
         })
         self.assertEqual(response.status_code,302)
@@ -1062,6 +1146,99 @@ class CommerceWorkflowTests(TestCase):
         lines=list(order.lines.order_by("product_id"))
         self.assertEqual(len(lines),2)
         self.assertEqual({line.reorder_rule_id for line in lines},{item["rule"].pk for item in suggestions})
+
+    def test_preferred_replenishment_automation_groups_safe_drafts_and_skips_missing_or_existing(self):
+        from inventory.models import ReorderRule
+        grouped=create_product(organization=self.org,actor=self.user,category=self.product.category,name="Second preferred part")
+        manual=create_product(organization=self.org,actor=self.user,category=self.product.category,name="Manual supplier part")
+        ProductSupplierPreference.objects.create(product=self.product,supplier=self.supplier)
+        ProductSupplierPreference.objects.create(product=grouped,supplier=self.supplier)
+        ReorderRule.objects.create(organization=self.org,product=self.product,location=self.location,reorder_point=11,target_level=15)
+        ReorderRule.objects.create(organization=self.org,product=grouped,location=self.location,reorder_point=1,target_level=4)
+        ReorderRule.objects.create(organization=self.org,product=manual,location=self.location,reorder_point=1,target_level=4)
+        movements_before=StockMovement.objects.filter(organization=self.org).count()
+
+        self.client.force_login(self.user)
+        page=self.client.get(reverse("reorder_list"))
+        self.assertContains(page,"Prepare drafts for preferred suppliers (2)")
+        response=self.client.post(reverse("purchase_order_prepare_preferred_drafts"))
+        self.assertRedirects(response,reverse("reorder_list"))
+        self.assertEqual(PurchaseOrder.objects.filter(organization=self.org,status=PurchaseOrder.Status.DRAFT).count(),1)
+        order=PurchaseOrder.objects.get(organization=self.org)
+        lines=list(order.lines.order_by("product_id"))
+        self.assertEqual(order.supplier_id,self.supplier.pk)
+        self.assertEqual(order.created_by_id,self.user.pk)
+        self.assertFalse(order.system_prepared)
+        self.assertEqual({line.product_id for line in lines},{self.product.pk,grouped.pk})
+        for line in lines:
+            self.assertIsNotNone(line.reorder_rule_id)
+            self.assertEqual(line.quantity,line.suggested_quantity)
+        self.assertEqual(next(line for line in lines if line.product_id==self.product.pk).suggested_position,Decimal("10.000"))
+        self.assertEqual(StockMovement.objects.filter(organization=self.org).count(),movements_before)
+
+        self.client.post(reverse("purchase_order_prepare_preferred_drafts"))
+        self.assertEqual(PurchaseOrder.objects.filter(organization=self.org,status=PurchaseOrder.Status.DRAFT).count(),1)
+        refreshed=self.client.get(reverse("reorder_list"))
+        self.assertEqual(sum(item["draft_exists"] for item in refreshed.context["recommendations"]),2)
+
+    def test_system_command_prepares_unattributed_review_draft_once_across_tenants(self):
+        from inventory.models import ReorderRule
+        other_org=Organization.objects.create(name="No due stock")
+        supplier=Party.objects.create(organization=self.org,kind=Party.Kind.SUPPLIER,name="Scheduled vendor")
+        ProductSupplierPreference.objects.create(product=self.product,supplier=supplier)
+        ReorderRule.objects.create(organization=self.org,product=self.product,location=self.location,reorder_point=11,target_level=15)
+        before=StockMovement.objects.filter(organization=self.org).count()
+
+        output=io.StringIO()
+        call_command("prepare_preferred_reorder_drafts",stdout=output)
+        order=PurchaseOrder.objects.get(organization=self.org)
+        self.assertEqual(order.status,PurchaseOrder.Status.DRAFT)
+        self.assertTrue(order.system_prepared)
+        self.assertIsNone(order.created_by_id)
+        self.assertEqual(order.lines.count(),1)
+        self.assertFalse(PurchaseOrder.objects.filter(organization=other_org).exists())
+        self.assertEqual(StockMovement.objects.filter(organization=self.org).count(),before)
+        self.assertIn("No supplier was contacted",output.getvalue())
+
+        call_command("prepare_preferred_reorder_drafts",stdout=io.StringIO())
+        self.assertEqual(PurchaseOrder.objects.filter(organization=self.org,status=PurchaseOrder.Status.DRAFT).count(),1)
+
+    def test_database_rejects_system_prepared_purchase_order_attributed_to_human(self):
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                PurchaseOrder.objects.create(organization=self.org,supplier=self.supplier,
+                    location=self.location,created_by=self.user,system_prepared=True)
+        self.assertFalse(PurchaseOrder.objects.filter(organization=self.org).exists())
+
+    def test_system_command_skips_missing_and_archived_preferred_suppliers(self):
+        from inventory.models import ReorderRule
+        valid_archived=Party.objects.create(organization=self.org,kind=Party.Kind.SUPPLIER,name="Archived vendor")
+        ProductSupplierPreference.objects.create(product=self.product,supplier=valid_archived)
+        ProductSupplierPreference.objects.filter(product=self.product).update(supplier=valid_archived)
+        valid_archived.is_archived=True
+        valid_archived.save(update_fields=("is_archived",))
+        ReorderRule.objects.create(organization=self.org,product=self.product,location=self.location,reorder_point=11,target_level=15)
+        no_preference=create_product(organization=self.org,actor=self.user,category=self.product.category,name="No vendor part")
+        ReorderRule.objects.create(organization=self.org,product=no_preference,location=self.location,reorder_point=1,target_level=2)
+        output=io.StringIO()
+        call_command("prepare_preferred_reorder_drafts",stdout=output)
+        self.assertFalse(PurchaseOrder.objects.exists())
+        self.assertIn("without an active preferred supplier",output.getvalue())
+        self.assertIn("skipped 0 rule(s) already in drafts and 2 rule(s)",output.getvalue())
+
+    def test_preferred_replenishment_automation_splits_supplier_groups_at_five_lines(self):
+        from inventory.models import ReorderRule
+        self.client.force_login(self.user)
+        for index in range(6):
+            product=create_product(organization=self.org,actor=self.user,category=self.product.category,name=f"Auto part {index}")
+            ProductSupplierPreference.objects.create(product=product,supplier=self.supplier)
+            ReorderRule.objects.create(organization=self.org,product=product,location=self.location,reorder_point=0,target_level=2)
+        response=self.client.post(reverse("purchase_order_prepare_preferred_drafts"))
+        self.assertRedirects(response,reverse("reorder_list"))
+        orders=list(PurchaseOrder.objects.filter(organization=self.org,status=PurchaseOrder.Status.DRAFT).order_by("pk"))
+        self.assertEqual(len(orders),2)
+        self.assertEqual(sorted(order.lines.count() for order in orders),[1,5])
+        self.assertTrue(all(order.supplier_id==self.supplier.pk for order in orders))
 
     def test_preferred_supplier_rejects_cross_tenant_or_customer_party(self):
         foreign=Organization.objects.create(name="Other supplier tenant")
@@ -1096,7 +1273,7 @@ class CommerceWorkflowTests(TestCase):
         suggestion=self.client.get(reverse("reorder_list")).context["recommendations"][0]
         apply_stock_transaction(organization=self.org,actor=self.user,product_id=self.product.pk,kind="receive",changes=[(self.location,Decimal("1"))],reason="Receipt",idempotency_key=uuid.uuid4())
         response=self.client.post(reverse("purchase_order_create"),{
-            "supplier":self.supplier.pk,"location":self.location.pk,"product":self.product.pk,
+            "supplier":self.supplier.pk,"location":self.location.pk,"product":self.product.pk,"expected_unit":"each",
             "quantity":str(suggestion["suggested_quantity"]),"suggestion_token":suggestion["suggestion_token"],
         })
         self.assertEqual(response.status_code,200)
@@ -1138,7 +1315,7 @@ class CommerceWorkflowTests(TestCase):
 
     def test_quote_to_dispatch_browser_journey(self):
         self.client.force_login(self.user)
-        response=self.client.post("/commerce/quotes/new/",{"customer":self.customer.pk,"product":self.product.pk,"quantity":"2","unit_price":"3.25"})
+        response=self.client.post("/commerce/quotes/new/",{"customer":self.customer.pk,"product":self.product.pk,"expected_unit":"each","quantity":"2","unit_price":"3.25"})
         self.assertEqual(response.status_code,302)
         quote=Quote.objects.get(customer=self.customer)
         self.assertEqual(StockReservation.objects.count(),0)
@@ -1153,7 +1330,7 @@ class CommerceWorkflowTests(TestCase):
 
     def test_purchase_order_browser_journey(self):
         self.client.force_login(self.user)
-        response=self.client.post("/commerce/purchases/new/",{"supplier":self.supplier.pk,"location":self.location.pk,"product":self.product.pk,"quantity":"3"})
+        response=self.client.post("/commerce/purchases/new/",{"supplier":self.supplier.pk,"location":self.location.pk,"product":self.product.pk,"expected_unit":"each","quantity":"3"})
         self.assertEqual(response.status_code,302)
         po=PurchaseOrder.objects.get(supplier=self.supplier)
         line=po.lines.get()
@@ -1216,7 +1393,7 @@ class CommerceWorkflowTests(TestCase):
         self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,before+Decimal("3"))
 
         response=self.client.post(url,{"copy_from":str(source.pk),"supplier":str(self.supplier.pk),"location":str(self.location.pk),
-            "product":str(self.product.pk),"quantity":"2","product_2":str(second.pk),"quantity_2":"4"})
+            "product":str(self.product.pk),"expected_unit":"each","quantity":"2","product_2":str(second.pk),"expected_unit_2":"each","quantity_2":"4"})
         self.assertEqual(response.status_code,302)
         repeat=PurchaseOrder.objects.filter(organization=self.org).exclude(pk=source.pk).get()
         self.assertEqual(repeat.status,PurchaseOrder.Status.DRAFT)
@@ -1455,6 +1632,301 @@ class CommerceWorkflowTests(TestCase):
         self.assertEqual(self.client.get(f"/commerce/purchases/{supplier_po.pk}/lines/{po_line.pk}/receive/").status_code,200)
         with self.assertRaises(CommerceError): approve_purchase_order(organization=self.org,actor=staff,order=PurchaseOrder.objects.create(organization=self.org,supplier=self.supplier,location=self.location,created_by=self.user))
 
+class SalesInvoiceWorkflowTests(TestCase):
+    def setUp(self):
+        self.user=User.objects.create_user(username="invoice-owner",password="test-pass-12345")
+        self.org=Organization.objects.create(name="Invoice Tenant")
+        Membership.objects.create(user=self.user,organization=self.org,role=Membership.Role.OWNER)
+        category=Category.objects.create(organization=self.org,name="Parts",code_prefix="INV")
+        self.product=create_product(organization=self.org,actor=self.user,category=category,name="Filter")
+        self.location=StockLocation.objects.create(organization=self.org,name="Main",code="MAIN")
+        self.customer=Party.objects.create(organization=self.org,kind=Party.Kind.CUSTOMER,name="Customer",email="buyer@example.test")
+        apply_stock_transaction(organization=self.org,actor=self.user,product_id=self.product.pk,kind="receive",changes=[(self.location,Decimal("10"))],reason="Opening",idempotency_key=uuid.uuid4())
+        self.order=create_order(organization=self.org,actor=self.user,customer=self.customer,location=self.location,lines=[(self.product.pk,"5","10.00")])
+        self.line=self.order.lines.get()
+
+    def dispatch(self,quantity):
+        dispatch_order(organization=self.org,actor=self.user,order=self.order,idempotency_key=uuid.uuid4(),quantities={self.line.pk:str(quantity)})
+
+    def configure_currency(self,currency="USD"):
+        config,_=SalesInvoiceSettings.objects.get_or_create(organization=self.org)
+        config.currency_code=currency
+        config.save(update_fields=["currency_code"])
+
+    def test_invoice_draft_uses_only_dispatched_quantity_and_snapshots_tax_and_price(self):
+        self.dispatch("2")
+        self.configure_currency()
+        config,_=SalesInvoiceSettings.objects.get_or_create(organization=self.org)
+        config.tax_rate=Decimal("15.00"); config.tax_mode="exclusive"; config.save(update_fields=["tax_rate","tax_mode"])
+        invoice=create_invoice_draft(organization=self.org,actor=self.user,order_id=self.order.pk,currency_confirmed=True)
+        line=invoice.lines.get()
+        self.assertEqual(line.quantity,Decimal("2")); self.assertEqual(line.subtotal_amount,Decimal("20.00"))
+        self.assertEqual(line.tax_amount,Decimal("3.00")); self.assertEqual(invoice.total_amount,Decimal("23.00"))
+        with self.assertRaisesMessage(CommerceError,"no dispatched quantities"):
+            create_invoice_draft(organization=self.org,actor=self.user,order_id=self.order.pk)
+        self.customer.name="Renamed customer"; self.customer.save(update_fields=["name"])
+        Product.objects.filter(pk=self.product.pk).update(name="Renamed product")
+        issued=issue_sales_invoice(organization=self.org,actor=self.user,invoice_id=invoice.pk)
+        self.assertEqual(issued.invoice_number,"INV-000001")
+        self.assertEqual(issued.customer_name_snapshot,"Customer")
+        self.assertEqual(issued.lines.get().description_snapshot,"Filter")
+        with self.assertRaises(ValidationError): issued.save()
+        with self.assertRaises(ValidationError): issued.lines.get().save()
+        with self.assertRaises(ValidationError): SalesInvoice.objects.filter(pk=issued.pk).update(total_amount=Decimal("0.00"))
+        with self.assertRaises(ValidationError): SalesInvoice.objects.filter(pk=issued.pk).delete()
+        with self.assertRaises(ValidationError): SalesInvoice.objects.bulk_create([issued])
+        with self.assertRaises(ValidationError): issued.lines.filter(pk=issued.lines.get().pk).update(quantity=Decimal("1"))
+        with self.assertRaises(ValidationError): issued.lines.filter(pk=issued.lines.get().pk).delete()
+        with self.assertRaises(ValidationError): SalesInvoiceLine.objects.bulk_create([
+            SalesInvoiceLine(invoice=issued,sales_order_line=self.line,product_code_snapshot="X",
+                description_snapshot="X",unit_snapshot="each",quantity=Decimal("1"),unit_price=Decimal("1"),
+                subtotal_amount=Decimal("1"),tax_amount=Decimal("0"),total_amount=Decimal("1"))
+        ])
+
+    def test_invoice_requires_explicit_currency_configuration_and_confirmation(self):
+        self.dispatch("1")
+        with self.assertRaisesMessage(CommerceError,"Set an organization currency"):
+            create_invoice_draft(organization=self.org,actor=self.user,order_id=self.order.pk,currency_confirmed=True)
+        self.configure_currency("CAD")
+        with self.assertRaisesMessage(CommerceError,"Confirm that the configured currency"):
+            create_invoice_draft(organization=self.org,actor=self.user,order_id=self.order.pk)
+
+    def test_cancelled_draft_releases_dispatched_quantity_and_payment_is_idempotent(self):
+        self.dispatch("2")
+        self.configure_currency()
+        draft=create_invoice_draft(organization=self.org,actor=self.user,order_id=self.order.pk,currency_confirmed=True)
+        cancel_sales_invoice_draft(organization=self.org,actor=self.user,invoice_id=draft.pk)
+        next_draft=create_invoice_draft(organization=self.org,actor=self.user,order_id=self.order.pk,currency_confirmed=True)
+        issued=issue_sales_invoice(organization=self.org,actor=self.user,invoice_id=next_draft.pk)
+        key=uuid.uuid4()
+        first,created=record_invoice_payment(organization=self.org,actor=self.user,invoice_id=issued.pk,amount="10.00",reference="cash",idempotency_key=key)
+        repeated,created_again=record_invoice_payment(organization=self.org,actor=self.user,invoice_id=issued.pk,amount="10.00",reference="cash",idempotency_key=key)
+        self.assertTrue(created); self.assertFalse(created_again); self.assertEqual(first.pk,repeated.pk)
+        with self.assertRaisesMessage(CommerceError,"different request"):
+            record_invoice_payment(organization=self.org,actor=self.user,invoice_id=issued.pk,amount="9.00",reference="cash",idempotency_key=key)
+        with self.assertRaisesMessage(CommerceError,"exceeds"):
+            record_invoice_payment(organization=self.org,actor=self.user,invoice_id=issued.pk,amount="14.00",reference="cash")
+        with self.assertRaises(ValidationError): first.delete()
+        with self.assertRaises(ValidationError): InvoicePaymentRecord.objects.filter(pk=first.pk).delete()
+        with self.assertRaises(ValidationError): InvoicePaymentRecord.objects.filter(pk=first.pk).update(reference="changed")
+        self.assertEqual(InvoicePaymentRecord.objects.filter(invoice=issued).count(),1)
+
+    def test_end_to_end_invoice_views_issue_and_record_manual_payment(self):
+        self.client=Client()
+        self.client.force_login(self.user)
+        self.dispatch("2")
+        self.configure_currency("GBP")
+        response=self.client.post(reverse("invoice_create_from_order",args=[self.order.pk]),{"confirm_currency":"on"})
+        self.assertEqual(response.status_code,302)
+        invoice=SalesInvoice.objects.get(organization=self.org)
+        self.assertEqual(response.url,reverse("sales_invoice_detail",args=[invoice.pk]))
+        response=self.client.post(reverse("sales_invoice_issue",args=[invoice.pk]))
+        self.assertEqual(response.status_code,302)
+        invoice.refresh_from_db(); self.assertEqual(invoice.invoice_number,"INV-000001")
+        response=self.client.post(reverse("sales_invoice_detail",args=[invoice.pk]),{
+            "amount":"5.00","reference":"cash","idempotency_key":str(uuid.uuid4())})
+        self.assertEqual(response.status_code,302)
+        self.assertEqual(InvoicePaymentRecord.objects.filter(invoice=invoice,amount=Decimal("5.00")).count(),1)
+        self.assertEqual(self.client.get(reverse("sales_invoice_list")).status_code,200)
+        self.assertEqual(self.client.get(reverse("sales_invoice_settings")).status_code,200)
+
+
+class SalesEnquiryWorkflowTests(TestCase):
+    def setUp(self):
+        self.user=User.objects.create_user(username="enquiry-owner",password="test-pass-12345")
+        self.org=Organization.objects.create(name="Enquiry workspace")
+        self.membership=Membership.objects.create(user=self.user,organization=self.org,role=Membership.Role.OWNER)
+        self.client.force_login(self.user)
+        self.category=Category.objects.create(organization=self.org,name="Enquiry parts",code_prefix="ENQ")
+        self.product=create_product(organization=self.org,actor=self.user,category=self.category,name="Filter",unit="each")
+        self.customer=Party.objects.create(organization=self.org,kind=Party.Kind.CUSTOMER,name="Apex Repairs",email="apex@example.test")
+
+    def create_enquiry(self, **changes):
+        values={"customer":str(self.customer.pk),"contact_name":"", "contact_email":"", "contact_phone":"",
+            "subject":"Need replacement filters", "details":"Please quote two filters for our warehouse.", "priority":"normal"}
+        values.update(changes)
+        return self.client.post(reverse("enquiry_create"),values)
+
+    def test_enquiry_identifies_exact_product_code_checks_current_availability_and_prefills_reviewable_quote(self):
+        code=self.product.primary_code
+        location=StockLocation.objects.create(organization=self.org,name="Main",code="MAIN")
+        apply_stock_transaction(organization=self.org,actor=self.user,product_id=self.product.pk,kind="receive",
+            changes=[(location,Decimal("5"))],reason="Opening stock",idempotency_key=uuid.uuid4())
+        response=self.create_enquiry(subject="Please quote",details=f"We need 8 x {code} for our site.")
+        enquiry=SalesEnquiry.objects.latest("pk")
+
+        detail=self.client.get(reverse("enquiry_detail",args=(enquiry.pk,)))
+        self.assertEqual(detail.status_code,200)
+        match=detail.context["identified_products"][0]
+        self.assertEqual(match["product"],self.product)
+        self.assertEqual(match["requested_quantity"],Decimal("8"))
+        self.assertTrue(match["shortage"])
+        self.assertContains(detail,"Shortage against total available stock")
+        self.assertEqual(StockReservation.objects.filter(organization=self.org).count(),0)
+
+        quote_form=self.client.get(reverse("quote_create"),{"enquiry_id":enquiry.pk,"matched_product":self.product.pk})
+        self.assertEqual(quote_form.status_code,200)
+        self.assertEqual(quote_form.context["form"]["product"].value(),self.product.pk)
+        self.assertEqual(quote_form.context["form"]["quantity"].value(),"8")
+        self.assertEqual(quote_form.context["form"]["unit_price"].value(),None)
+
+    def test_enquiry_matches_supplier_specific_cross_reference_without_fabricating_quantity(self):
+        from .models import SupplierProductCode
+        supplier=Party.objects.create(organization=self.org,kind=Party.Kind.SUPPLIER,name="Supply source")
+        SupplierProductCode.objects.create(organization=self.org,supplier=supplier,product=self.product,code="SUP-FLTR-77")
+        response=self.create_enquiry(subject="Replacement part",details="Can you quote SUP-FLTR-77?")
+        enquiry=SalesEnquiry.objects.latest("pk")
+        detail=self.client.get(reverse("enquiry_detail",args=(enquiry.pk,)))
+        self.assertEqual(len(detail.context["identified_products"]),1)
+        match=detail.context["identified_products"][0]
+        self.assertEqual(match["product"],self.product)
+        self.assertIsNone(match["requested_quantity"])
+        self.assertIn(("SUP-FLTR-77","Supply source reference"),match["codes"])
+        self.assertContains(detail,"Quantity needs confirmation")
+
+    def test_enquiry_reports_stock_spread_across_locations_without_claiming_single_site_fulfilment(self):
+        code=self.product.primary_code
+        for name,location_code in (("North","NORTH"),("South","SOUTH")):
+            location=StockLocation.objects.create(organization=self.org,name=name,code=location_code)
+            apply_stock_transaction(organization=self.org,actor=self.user,product_id=self.product.pk,kind="receive",
+                changes=[(location,Decimal("4"))],reason="Recorded opening",idempotency_key=uuid.uuid4())
+        self.create_enquiry(subject="Request",details=f"Need 7 x {code}.")
+        enquiry=SalesEnquiry.objects.latest("pk")
+        detail=self.client.get(reverse("enquiry_detail",args=(enquiry.pk,)))
+        match=detail.context["identified_products"][0]
+        self.assertFalse(match["shortage"])
+        self.assertFalse(match["single_location_can_fulfill"])
+        self.assertTrue(match["stock_spread_across_locations"])
+        self.assertContains(detail,"Available across sites; transfer or split fulfilment may be needed")
+
+    def test_enquiry_matching_is_tenant_scoped_and_conflicting_quantities_require_review(self):
+        foreign=Organization.objects.create(name="Other enquiry workspace")
+        foreign_user=User.objects.create_user(username="enquiry-code-foreign",password="test-pass-12345")
+        Membership.objects.create(user=foreign_user,organization=foreign,role=Membership.Role.OWNER)
+        foreign_category=Category.objects.create(organization=foreign,name="Other",code_prefix="OTH")
+        private_product=create_product(organization=foreign,actor=foreign_user,category=foreign_category,
+            name="Private item",existing_code="PRIVATE-ENQ-88")
+        response=self.create_enquiry(subject="Parts",details="Need 1 x PRIVATE-ENQ-88; also 2 x PRIVATE-ENQ-88.")
+        enquiry=SalesEnquiry.objects.latest("pk")
+        detail=self.client.get(reverse("enquiry_detail",args=(enquiry.pk,)))
+        self.assertEqual(detail.context["identified_products"],[])
+        self.assertNotContains(detail,private_product.name)
+
+        response=self.create_enquiry(subject="Repeated request",details=f"Need 1 x {self.product.primary_code} and 2 x {self.product.primary_code}.")
+        enquiry=SalesEnquiry.objects.latest("pk")
+        match=self.client.get(reverse("enquiry_detail",args=(enquiry.pk,))).context["identified_products"][0]
+        self.assertTrue(match["quantity_ambiguous"])
+        self.assertIsNone(match["requested_quantity"])
+
+    def test_shared_supplier_reference_lists_all_candidates_instead_of_choosing_one(self):
+        from .models import SupplierProductCode
+        second=create_product(organization=self.org,actor=self.user,category=self.category,name="Alternate filter",existing_code="ALT-ENQ-55")
+        first_supplier=Party.objects.create(organization=self.org,kind=Party.Kind.SUPPLIER,name="Vendor one")
+        second_supplier=Party.objects.create(organization=self.org,kind=Party.Kind.SUPPLIER,name="Vendor two")
+        SupplierProductCode.objects.create(organization=self.org,supplier=first_supplier,product=self.product,code="COMMON-ITEM-9")
+        SupplierProductCode.objects.create(organization=self.org,supplier=second_supplier,product=second,code="COMMON-ITEM-9")
+        self.create_enquiry(subject="Sourcing reference",details="Can you quote COMMON-ITEM-9?")
+        enquiry=SalesEnquiry.objects.latest("pk")
+        matches=self.client.get(reverse("enquiry_detail",args=(enquiry.pk,))).context["identified_products"]
+        self.assertEqual({match["product"].pk for match in matches},{self.product.pk,second.pk})
+        self.assertTrue(all(match["requested_quantity"] is None for match in matches))
+
+    def test_manager_can_record_search_update_and_triage_enquiry(self):
+        response=self.create_enquiry()
+        enquiry=SalesEnquiry.objects.get(organization=self.org)
+        self.assertRedirects(response,reverse("enquiry_detail",args=(enquiry.pk,)))
+        self.assertContains(self.client.get(reverse("enquiry_list")),"Need replacement filters")
+        legacy=self.client.get(reverse("enquiry_list"),{"q":"private contact@example.test"})
+        self.assertRedirects(legacy,reverse("enquiry_list"))
+        response=self.client.post(reverse("enquiry_list"),{"q":"warehouse","status":"new"})
+        self.assertContains(response,"Need replacement filters")
+        self.assertEqual(response.request["PATH_INFO"],reverse("enquiry_list"))
+        response=self.client.post(reverse("enquiry_manage",args=(enquiry.pk,)),{
+            "customer":str(self.customer.pk),"priority":"high","status":"in_progress",
+        })
+        self.assertRedirects(response,reverse("enquiry_detail",args=(enquiry.pk,)))
+        enquiry.refresh_from_db()
+        self.assertEqual(enquiry.status,SalesEnquiry.Status.IN_PROGRESS)
+        self.assertEqual(enquiry.priority,SalesEnquiry.Priority.HIGH)
+        self.assertEqual(enquiry.updated_by,self.user)
+
+    def test_unlinked_enquiry_requires_a_contact_name_and_customer_before_quote(self):
+        response=self.create_enquiry(customer="",contact_name="")
+        self.assertEqual(response.status_code,200)
+        self.assertContains(response,"Enter a contact name or choose an existing customer.")
+        response=self.create_enquiry(customer="",contact_name="Walk-in buyer")
+        enquiry=SalesEnquiry.objects.latest("pk")
+        self.assertRedirects(response,reverse("enquiry_detail",args=(enquiry.pk,)))
+        detail=self.client.get(reverse("enquiry_detail",args=(enquiry.pk,)))
+        self.assertContains(detail,"Link this enquiry to an existing customer")
+
+    def test_enquiry_converts_to_linked_quote_once_without_reserving_stock(self):
+        response=self.create_enquiry(contact_name="Sam Buyer",contact_email="sam@apex.example.test",contact_phone="+27 82 555 0100")
+        enquiry=SalesEnquiry.objects.latest("pk")
+        get=self.client.get(reverse("quote_create"),{"enquiry_id":enquiry.pk})
+        self.assertEqual(get.status_code,200)
+        self.assertContains(get,"Quote for enquiry")
+        self.assertEqual(get.context["form"]["customer"].value(),self.customer.pk)
+        posted=self.client.post(reverse("quote_create"),{
+            "enquiry_id":str(enquiry.pk),"customer":str(self.customer.pk),
+            "product":str(self.product.pk),"quantity":"2","unit_price":"8.50","expected_unit":"each",
+        })
+        self.assertRedirects(posted,reverse("enquiry_detail",args=(enquiry.pk,)))
+        quote=Quote.objects.get(organization=self.org,source_enquiry=enquiry)
+        enquiry.refresh_from_db()
+        self.assertEqual(enquiry.status,SalesEnquiry.Status.QUOTED)
+        self.assertEqual(enquiry.source_quote,quote)
+        self.assertEqual(quote.contact_name_snapshot,"Sam Buyer")
+        self.assertEqual(quote.contact_email_snapshot,"sam@apex.example.test")
+        self.assertEqual(quote.contact_phone_snapshot,"+27 82 555 0100")
+        quote_document=self.client.get(reverse("quote_document",args=(quote.pk,)))
+        self.assertContains(quote_document,"Attention: Sam Buyer")
+        self.assertContains(quote_document,"sam@apex.example.test")
+        self.assertContains(quote_document,"+27 82 555 0100")
+        self.assertFalse(StockReservation.objects.filter(organization=self.org,product=self.product).exists())
+        retry=self.client.get(reverse("quote_create"),{"enquiry_id":enquiry.pk})
+        self.assertRedirects(retry,reverse("enquiry_detail",args=(enquiry.pk,)))
+        self.assertEqual(Quote.objects.filter(source_enquiry=enquiry).count(),1)
+
+    def test_quote_contact_snapshot_falls_back_per_field_to_customer_directory(self):
+        enquiry=SalesEnquiry.objects.create(organization=self.org,customer=self.customer,
+            contact_name="",contact_email="",contact_phone="",subject="Directory contact",
+            details="Use our saved details",created_by=self.user)
+        quote=create_quote(organization=self.org,actor=self.user,customer=self.customer,
+            lines=[(self.product.pk,Decimal("1"),Decimal("2.00"))],
+            expected_units={self.product.pk:self.product.unit},source_enquiry=enquiry)
+        self.assertEqual(quote.contact_name_snapshot,self.customer.name)
+        self.assertEqual(quote.contact_email_snapshot,self.customer.email)
+        self.assertEqual(quote.contact_phone_snapshot,self.customer.phone)
+
+    def test_quote_status_cannot_be_set_without_quote_and_cross_tenant_enquiry_is_hidden(self):
+        self.create_enquiry()
+        enquiry=SalesEnquiry.objects.latest("pk")
+        invalid=self.client.post(reverse("enquiry_manage",args=(enquiry.pk,)),{
+            "customer":str(self.customer.pk),"priority":"normal","status":"quoted",
+        })
+        self.assertEqual(invalid.status_code,400)
+        self.assertContains(invalid,"Convert this enquiry to a quote before marking it quoted.",status_code=400)
+        other=Organization.objects.create(name="Other enquiry workspace")
+        foreign_user=User.objects.create_user(username="foreign-enquiry-owner",password="test-pass-12345")
+        Membership.objects.create(user=foreign_user,organization=other,role=Membership.Role.OWNER)
+        foreign=SalesEnquiry.objects.create(organization=other,contact_name="Private contact",subject="Private request",
+            details="Private details",created_by=foreign_user)
+        response=self.client.get(reverse("enquiry_detail",args=(foreign.pk,)))
+        self.assertEqual(response.status_code,404)
+
+    def test_read_only_member_can_view_but_cannot_create_or_manage_enquiries(self):
+        self.create_enquiry()
+        enquiry=SalesEnquiry.objects.latest("pk")
+        self.membership.role=Membership.Role.READ_ONLY
+        self.membership.save(update_fields=("role",))
+        self.assertEqual(self.client.get(reverse("enquiry_detail",args=(enquiry.pk,))).status_code,200)
+        self.assertRedirects(self.client.get(reverse("enquiry_create")),reverse("dashboard"))
+        self.assertRedirects(self.client.post(reverse("enquiry_manage",args=(enquiry.pk,)),{
+            "customer":str(self.customer.pk),"priority":"normal","status":"closed",
+        }),reverse("dashboard"))
+
+
 @skipUnlessDBFeature("has_select_for_update")
 class CommerceConcurrencyTests(TransactionTestCase):
     reset_sequences=True
@@ -1467,6 +1939,134 @@ class CommerceConcurrencyTests(TransactionTestCase):
         self.location=StockLocation.objects.create(organization=self.org,name="Main",code="MAIN")
         self.customer=Party.objects.create(organization=self.org,kind=Party.Kind.CUSTOMER,name="Customer")
         apply_stock_transaction(organization=self.org,actor=self.user,product_id=self.product.pk,kind="receive",changes=[(self.location,Decimal("5"))],reason="Opening",idempotency_key=uuid.uuid4())
+    def test_concurrent_preferred_replenishment_runs_create_only_one_draft(self):
+        from inventory.models import ReorderRule
+        from .services import prepare_preferred_reorder_drafts
+        supplier=Party.objects.create(organization=self.org,kind=Party.Kind.SUPPLIER,name="Automatic supplier")
+        ProductSupplierPreference.objects.create(product=self.product,supplier=supplier)
+        ReorderRule.objects.create(organization=self.org,product=self.product,location=self.location,reorder_point=6,target_level=10)
+        barrier=Barrier(2)
+        def prepare(_):
+            try:
+                barrier.wait(timeout=10)
+                orders,_=prepare_preferred_reorder_drafts(organization=self.org,actor=self.user)
+                return len(orders)
+            finally:
+                connections.close_all()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes=list(pool.map(prepare,range(2)))
+        self.assertEqual(sum(outcomes),1)
+        self.assertEqual(PurchaseOrder.objects.filter(organization=self.org,status=PurchaseOrder.Status.DRAFT).count(),1)
+
+    def test_concurrent_system_preparation_creates_one_unattributed_draft(self):
+        from inventory.models import ReorderRule
+        from .services import prepare_preferred_reorder_drafts
+        supplier=Party.objects.create(organization=self.org,kind=Party.Kind.SUPPLIER,name="System prepared vendor")
+        ProductSupplierPreference.objects.create(product=self.product,supplier=supplier)
+        ReorderRule.objects.create(organization=self.org,product=self.product,location=self.location,reorder_point=6,target_level=10)
+        barrier=Barrier(2)
+        def prepare(_):
+            close_old_connections()
+            try:
+                barrier.wait(timeout=10)
+                orders,_=prepare_preferred_reorder_drafts(organization=self.org,actor=None,system_prepared=True)
+                return len(orders)
+            finally:
+                connections.close_all()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes=list(pool.map(prepare,range(2)))
+        self.assertEqual(sum(outcomes),1)
+        order=PurchaseOrder.objects.get(organization=self.org)
+        self.assertTrue(order.system_prepared)
+        self.assertIsNone(order.created_by_id)
+
+    def test_concurrent_quote_conversion_from_one_enquiry_creates_one_quote(self):
+        enquiry=SalesEnquiry.objects.create(organization=self.org,customer=self.customer,contact_name="",
+            subject="Race quote",details="One quotation",created_by=self.user)
+        start=Barrier(2)
+
+        def run():
+            close_old_connections()
+            try:
+                start.wait(timeout=10)
+                try:
+                    create_quote(organization=self.org,actor=self.user,customer=self.customer,
+                        lines=[(self.product.pk,Decimal("1"),Decimal("1.00"))],source_enquiry=enquiry)
+                    return "created"
+                except CommerceError:
+                    return "conflict"
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes=list(pool.map(lambda _:run(),range(2)))
+        self.assertEqual(sorted(outcomes),["conflict","created"])
+        self.assertEqual(Quote.objects.filter(organization=self.org,source_enquiry=enquiry).count(),1)
+        enquiry.refresh_from_db()
+        self.assertEqual(enquiry.status,SalesEnquiry.Status.QUOTED)
+
+    def test_concurrent_enquiry_close_and_quote_conversion_preserve_consistent_state(self):
+        from .services import update_sales_enquiry
+        enquiry=SalesEnquiry.objects.create(organization=self.org,customer=self.customer,subject="Race close",
+            details="Close or quote",created_by=self.user)
+        start=Barrier(2)
+
+        def quote():
+            close_old_connections()
+            try:
+                start.wait(timeout=10)
+                try:
+                    create_quote(organization=self.org,actor=self.user,customer=self.customer,
+                        lines=[(self.product.pk,Decimal("1"),Decimal("1.00"))],source_enquiry=enquiry)
+                    return "quote"
+                except CommerceError:
+                    return "conflict"
+            finally:
+                connections.close_all()
+
+        def close_enquiry():
+            close_old_connections()
+            try:
+                start.wait(timeout=10)
+                try:
+                    update_sales_enquiry(organization=self.org,actor=self.user,enquiry_id=enquiry.pk,
+                        customer=self.customer,priority=SalesEnquiry.Priority.HIGH,status=SalesEnquiry.Status.CLOSED)
+                    return "closed"
+                except CommerceError:
+                    return "conflict"
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes=[pool.submit(quote),pool.submit(close_enquiry)]
+            results=[future.result() for future in outcomes]
+        enquiry.refresh_from_db()
+        if "closed" in results:
+            self.assertEqual(enquiry.status,SalesEnquiry.Status.CLOSED)
+            self.assertFalse(Quote.objects.filter(source_enquiry=enquiry).exists())
+        else:
+            self.assertEqual(results.count("quote"),1)
+            self.assertEqual(enquiry.status,SalesEnquiry.Status.QUOTED)
+            self.assertTrue(Quote.objects.filter(source_enquiry=enquiry).exists())
+    def test_concurrent_supplier_return_requests_cannot_exceed_received_quantity(self):
+        from .services import create_supplier_return
+        po=create_purchase_order(organization=self.org,actor=self.user,supplier=Party.objects.create(organization=self.org,kind=Party.Kind.SUPPLIER,name="Return supplier"),location=self.location,lines=[(self.product.pk,"2")])
+        po_line=po.lines.get(); approve_purchase_order(organization=self.org,actor=self.user,order=po)
+        receive_purchase_order(organization=self.org,actor=self.user,order=po,idempotency_key=uuid.uuid4(),quantities={po_line.pk:"2"})
+        barrier=Barrier(2)
+        def request_return(index):
+            try:
+                barrier.wait(timeout=10)
+                create_supplier_return(organization=self.org,actor=self.user,purchase_order_line_id=po_line.pk,quantity="2",reason=f"Duplicate return {index}",idempotency_key=uuid.uuid4())
+                return True
+            except CommerceError:
+                return False
+            finally:
+                connections.close_all()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes=list(pool.map(request_return,range(2)))
+        self.assertEqual(outcomes.count(True),1)
+        self.assertEqual(SupplierReturn.objects.filter(organization=self.org).count(),1)
     def test_concurrent_contact_imports_cannot_create_case_variant_duplicates(self):
         content=b"name,email,phone,status\nConcurrent supplier,,,active\n"
         batches=[create_party_import_preview(organization=self.org,actor=self.user,kind=Party.Kind.SUPPLIER,content=content,file_name=f"batch-{index}.csv") for index in range(2)]
@@ -1578,7 +2178,7 @@ class CommerceConcurrencyTests(TransactionTestCase):
         self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,Decimal("5.000"))
         self.assertEqual(StockMovement.objects.filter(kind="receive",transaction__reason=f"Customer return #{record.pk} inspection").count(),1)
 
-    def test_concurrent_assisted_purchase_approvals_do_not_double_commit_one_suggestion(self):
+    def test_concurrent_assisted_creation_cannot_create_duplicate_drafts(self):
         from inventory.models import ReorderRule
         from inventory.services import reorder_recommendations
         rule=ReorderRule.objects.create(organization=self.org,product=self.product,location=self.location,reorder_point=6,target_level=10)
@@ -1587,22 +2187,22 @@ class CommerceConcurrencyTests(TransactionTestCase):
             "organization":self.org.pk,"rule":rule.pk,"product":self.product.pk,"location":self.location.pk,
             "quantity":format(recommendation["suggested_quantity"],"f"),"position":format(recommendation["inventory_position"],"f"),
         },salt="stocksystem.reorder-suggestion",compress=True)
-        po1=create_purchase_order(organization=self.org,actor=self.user,supplier=Party.objects.create(organization=self.org,kind=Party.Kind.SUPPLIER,name="Concurrent vendor"),location=self.location,lines=[(self.product.pk,recommendation["suggested_quantity"])],suggestion_token=token)
-        po2=create_purchase_order(organization=self.org,actor=self.user,supplier=po1.supplier,location=self.location,lines=[(self.product.pk,recommendation["suggested_quantity"])],suggestion_token=token)
+        supplier=Party.objects.create(organization=self.org,kind=Party.Kind.SUPPLIER,name="Concurrent vendor")
         barrier=Barrier(2)
-        def approve(order_id):
+        def create(_):
             try:
                 barrier.wait(timeout=10)
-                approve_purchase_order(organization=self.org,actor=self.user,order=PurchaseOrder.objects.get(pk=order_id))
+                create_purchase_order(organization=self.org,actor=self.user,supplier=supplier,location=self.location,
+                    lines=[(self.product.pk,recommendation["suggested_quantity"])],suggestion_token=token)
                 return True
             except CommerceError:
                 return False
             finally:
                 connections.close_all()
         with ThreadPoolExecutor(max_workers=2) as pool:
-            outcomes=list(pool.map(approve,(po1.pk,po2.pk)))
+            outcomes=list(pool.map(create,range(2)))
         self.assertEqual(outcomes.count(True),1)
-        self.assertEqual(PurchaseOrder.objects.filter(organization=self.org,status=PurchaseOrder.Status.APPROVED).count(),1)
+        self.assertEqual(PurchaseOrder.objects.filter(organization=self.org,status=PurchaseOrder.Status.DRAFT).count(),1)
 
     def test_assisted_purchase_approval_waits_for_stock_change_then_rejects_stale_suggestion(self):
         from inventory.models import ReorderRule
@@ -1675,3 +2275,157 @@ class CommerceConcurrencyTests(TransactionTestCase):
         self.assertEqual(order.status,PurchaseOrder.Status.DRAFT)
         self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,Decimal("6.000"))
         self.assertEqual(PurchaseOrder.objects.filter(organization=self.org,status=PurchaseOrder.Status.APPROVED).count(),0)
+
+    def test_assisted_purchase_approval_waits_for_customer_reservation_then_rejects_stale_suggestion(self):
+        from inventory.models import ReorderRule
+        from inventory.services import reorder_recommendations
+        rule=ReorderRule.objects.create(organization=self.org,product=self.product,location=self.location,reorder_point=5,target_level=10)
+        recommendation=reorder_recommendations(self.org)[0]
+        token=signing.dumps({
+            "organization":self.org.pk,"rule":rule.pk,"product":self.product.pk,"location":self.location.pk,
+            "quantity":format(recommendation["suggested_quantity"],"f"),"position":format(recommendation["inventory_position"],"f"),
+        },salt="stocksystem.reorder-suggestion",compress=True)
+        supplier=Party.objects.create(organization=self.org,kind=Party.Kind.SUPPLIER,name="Reservation race vendor")
+        order=create_purchase_order(organization=self.org,actor=self.user,supplier=supplier,location=self.location,
+            lines=[(self.product.pk,recommendation["suggested_quantity"])],suggestion_token=token)
+        reservation_written=Event()
+        allow_reservation_commit=Event()
+        approval_started=Event()
+        approval_connection_ready=Event()
+        approval_backend_pid=[]
+        approval_setup_error=[]
+
+        def reserve_and_hold_commit():
+            try:
+                with transaction.atomic():
+                    create_order(organization=self.org,actor=self.user,customer=self.customer,location=self.location,
+                        lines=[(self.product.pk,"1","1.00")])
+                    reservation_written.set()
+                    if not allow_reservation_commit.wait(timeout=10):
+                        raise TimeoutError("reservation transaction was not released")
+            finally:
+                connections.close_all()
+
+        def approve():
+            approval_started.set()
+            try:
+                connection=connections["default"]
+                connection.ensure_connection()
+                approval_backend_pid.append(connection.connection.info.backend_pid)
+                approval_connection_ready.set()
+                approve_purchase_order(organization=self.org,actor=self.user,order=PurchaseOrder.objects.get(pk=order.pk))
+                return True
+            except CommerceError:
+                return False
+            except Exception as error:
+                approval_setup_error.append(repr(error))
+                approval_connection_ready.set()
+                raise
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            reservation_future=pool.submit(reserve_and_hold_commit)
+            self.assertTrue(reservation_written.wait(timeout=10))
+            approval_future=pool.submit(approve)
+            self.assertTrue(approval_started.wait(timeout=10))
+            self.assertTrue(approval_connection_ready.wait(timeout=10),str(approval_setup_error))
+            self.assertTrue(approval_backend_pid,str(approval_setup_error))
+            wait_deadline=monotonic()+10
+            while monotonic()<wait_deadline:
+                with connections["default"].cursor() as cursor:
+                    cursor.execute("SELECT wait_event_type FROM pg_stat_activity WHERE pid=%s",[approval_backend_pid[0]])
+                    row=cursor.fetchone()
+                if row and row[0]=="Lock":
+                    break
+                sleep(0.01)
+            self.assertTrue(row and row[0]=="Lock","purchase approval did not contend on the uncommitted stock reservation balance")
+            allow_reservation_commit.set()
+            reservation_future.result(timeout=10)
+            self.assertFalse(approval_future.result(timeout=10))
+        order.refresh_from_db()
+        self.assertEqual(order.status,PurchaseOrder.Status.DRAFT)
+        self.assertEqual(StockBalance.objects.get(product=self.product,location=self.location).on_hand,Decimal("5.000"))
+        self.assertEqual(StockReservation.objects.get(product=self.product,location=self.location).open_quantity,Decimal("1.000"))
+        self.assertEqual(PurchaseOrder.objects.filter(organization=self.org,status=PurchaseOrder.Status.APPROVED).count(),0)
+
+    def test_concurrent_invoice_issue_allocates_distinct_sequential_numbers(self):
+        from .services import create_invoice_draft, issue_sales_invoice
+        config,_=SalesInvoiceSettings.objects.get_or_create(organization=self.org)
+        config.currency_code="USD"; config.save(update_fields=["currency_code"])
+        invoices=[]
+        for _ in range(2):
+            order=create_order(organization=self.org,actor=self.user,customer=self.customer,location=self.location,lines=[(self.product.pk,"1","5.00")])
+            line=order.lines.get()
+            dispatch_order(organization=self.org,actor=self.user,order=order,idempotency_key=uuid.uuid4(),quantities={line.pk:"1"})
+            invoices.append(create_invoice_draft(organization=self.org,actor=self.user,order_id=order.pk,currency_confirmed=True))
+        barrier=Barrier(2)
+        def issue(invoice_id):
+            try:
+                barrier.wait(timeout=10)
+                result=issue_sales_invoice(organization=self.org,actor=self.user,invoice_id=invoice_id)
+                return result.invoice_number
+            finally:
+                connections.close_all()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            numbers=list(pool.map(issue,[invoice.pk for invoice in invoices]))
+        self.assertEqual(set(numbers),{"INV-000001","INV-000002"})
+
+    def _issued_invoice_for_payment_race(self, *, quantity="4", unit_price="10.00"):
+        from .services import create_invoice_draft, issue_sales_invoice
+        config,_=SalesInvoiceSettings.objects.get_or_create(organization=self.org)
+        config.currency_code="USD"
+        config.save(update_fields=("currency_code",))
+        order=create_order(organization=self.org,actor=self.user,customer=self.customer,location=self.location,
+            lines=[(self.product.pk,quantity,unit_price)])
+        line=order.lines.get()
+        dispatch_order(organization=self.org,actor=self.user,order=order,idempotency_key=uuid.uuid4(),quantities={line.pk:quantity})
+        draft=create_invoice_draft(organization=self.org,actor=self.user,order_id=order.pk,currency_confirmed=True)
+        return issue_sales_invoice(organization=self.org,actor=self.user,invoice_id=draft.pk)
+
+    def test_concurrent_competing_payments_cannot_overpay_invoice(self):
+        invoice=self._issued_invoice_for_payment_race()
+        barrier=Barrier(2)
+
+        def pay(reference):
+            try:
+                barrier.wait(timeout=10)
+                record,created=record_invoice_payment(organization=self.org,actor=self.user,invoice_id=invoice.pk,
+                    amount="25.00",reference=reference,idempotency_key=uuid.uuid4())
+                return ("created" if created else "replayed",record.pk)
+            except CommerceError as error:
+                return ("rejected",str(error))
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results=list(pool.map(pay,["cash-1","cash-2"]))
+
+        self.assertEqual(sum(result[0]=="created" for result in results),1)
+        rejected=[result for result in results if result[0]=="rejected"]
+        self.assertEqual(len(rejected),1)
+        self.assertIn("exceeds",rejected[0][1])
+        paid=InvoicePaymentRecord.objects.filter(invoice_id=invoice.pk).aggregate(total=Sum("amount"))["total"]
+        self.assertEqual(paid,Decimal("25.00"))
+        self.assertLessEqual(paid,invoice.total_amount)
+
+    def test_concurrent_same_key_payment_retry_creates_one_record(self):
+        invoice=self._issued_invoice_for_payment_race()
+        key=uuid.uuid4()
+        barrier=Barrier(2)
+
+        def pay():
+            try:
+                barrier.wait(timeout=10)
+                record,created=record_invoice_payment(organization=self.org,actor=self.user,invoice_id=invoice.pk,
+                    amount="8.00",reference="cash receipt",idempotency_key=key)
+                return record.pk,created
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results=list(pool.map(lambda _:pay(),range(2)))
+
+        self.assertEqual(results[0][0],results[1][0])
+        self.assertEqual(sum(created for _,created in results),1)
+        self.assertEqual(InvoicePaymentRecord.objects.filter(organization=self.org,idempotency_key=key).count(),1)

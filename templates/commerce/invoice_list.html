@@ -1,0 +1,6 @@
+{% extends "base.html" %}
+{% block title %}Invoices · TitanByte{% endblock %}
+{% block content %}
+<header class="page-header"><div><p class="eyebrow">Sales</p><h1>Invoices</h1><p>Draft invoices from dispatched quantities, then issue them for a sequential workspace number.</p></div><a class="button secondary" href="{% url 'sales_invoice_settings' %}">Invoice defaults</a></header>
+<section class="panel"><div class="table-wrap"><table><thead><tr><th>Invoice</th><th>Order</th><th>Customer</th><th>Status</th><th>Total snapshot</th></tr></thead><tbody>{% for invoice in invoices %}<tr><td><a href="{% url 'sales_invoice_detail' invoice.pk %}">{{ invoice.invoice_number|default:"Draft" }}</a></td><td><a href="{% url 'order_detail' invoice.sales_order_id %}">Order #{{ invoice.sales_order_id }}</a></td><td>{{ invoice.customer_name_snapshot }}</td><td>{{ invoice.get_status_display }}</td><td>{{ invoice.currency_code }} {{ invoice.total_amount }}</td></tr>{% empty %}<tr><td colspan="5">No invoices have been prepared.</td></tr>{% endfor %}</tbody></table></div></section>
+{% endblock %}

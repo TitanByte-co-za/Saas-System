@@ -8,19 +8,83 @@
 </head>
 <body>
 <a class="skip-link" href="#main">Skip to content</a>
-<header class="topbar">
-  <a class="brand" href="{% url 'dashboard' %}">TitanByte <span>StockSystem</span></a>
-  {% if user.is_authenticated %}
-  <nav aria-label="Main navigation">
-    {% if active_membership %}<a href="{% url 'dashboard' %}">Overview</a><a href="{% url 'product_search' %}">Find</a><a href="{% url 'product_list' %}">Products</a><a href="{% url 'location_list' %}">Locations</a><a href="{% url 'movement_list' %}">Stock activity</a><a href="{% url 'stocktake_list' %}">Stocktakes</a><a href="{% url 'reorder_list' %}">Replenishment</a><a href="{% url 'order_list' %}">Sales</a><a href="{% url 'sales_return_list' %}">Returns</a><a href="{% url 'quote_list' %}">Quotes</a><a href="{% url 'customer_list' %}">Customers</a><a href="{% url 'supplier_list' %}">Suppliers</a><a href="{% url 'purchase_order_list' %}">Purchasing</a><a href="{% url 'operations_report' %}">Reports</a><a href="{% url 'import_upload' %}">Import & export</a>{% if active_membership.role == 'owner' or active_membership.role == 'admin' %}<a href="{% url 'member_list' %}">Members</a>{% endif %}{% endif %}
-  </nav>
-  <div class="user-menu">{% if active_membership %}<span class="org-name">{{ active_membership.organization.name }}</span>{% endif %}<span>{{ user.first_name|default:user.username }}</span><a href="{% url 'password_change' %}">Change password</a><form method="post" action="{% url 'logout' %}">{% csrf_token %}<button class="link-button" type="submit">Sign out</button></form></div>
-  {% endif %}
-</header>
-<main id="main" class="page">
-  {% if messages %}<div class="messages" aria-live="polite">{% for message in messages %}<p class="message {{ message.tags }}">{{ message }}</p>{% endfor %}</div>{% endif %}
+{% if user.is_authenticated %}
+<div class="app-shell">
+  <aside class="sidebar" aria-label="Workspace navigation">
+    <a class="brand" href="{% url 'dashboard' %}"><span class="brand-mark" aria-hidden="true">T</span><span class="brand-copy">TitanByte<small>StockSystem</small></span></a>
+    {% if active_membership %}
+    <span class="visually-hidden" id="nav-scroll-help">On narrow screens, this navigation scrolls horizontally to show all destinations.</span>
+    <nav class="primary-nav" aria-label="Main navigation" aria-describedby="nav-scroll-help">
+      <span class="nav-label">Workspace</span>
+      <a class="nav-link {% if request.path == '/dashboard/' or request.resolver_match.url_name == 'workspace_search' %}active{% endif %}" href="{% url 'dashboard' %}" {% if request.path == '/dashboard/' or request.resolver_match.url_name == 'workspace_search' %}aria-current="page"{% endif %}>Workspace</a>
+      {% if 'sales' in enabled_modules or 'purchasing' in enabled_modules %}<span class="nav-label">Sales and purchasing</span>{% endif %}
+      {% if 'sales' in enabled_modules %}
+      <a class="nav-link {% if '/commerce/enquiries/' in request.path %}active{% endif %}" href="{% url 'enquiry_list' %}" {% if '/commerce/enquiries/' in request.path %}aria-current="page"{% endif %}>Enquiries</a>
+      <a class="nav-link {% if '/commerce/quotes/' in request.path %}active{% endif %}" href="{% url 'quote_list' %}" {% if '/commerce/quotes/' in request.path %}aria-current="page"{% endif %}>Quotations</a>
+      <a class="nav-link {% if '/commerce/orders/' in request.path %}active{% endif %}" href="{% url 'order_list' %}" {% if '/commerce/orders/' in request.path %}aria-current="page"{% endif %}>Sales orders</a>
+      <a class="nav-link {% if '/commerce/invoices/' in request.path %}active{% endif %}" href="{% url 'sales_invoice_list' %}" {% if '/commerce/invoices/' in request.path %}aria-current="page"{% endif %}>Invoices</a>
+      <a class="nav-link {% if '/commerce/returns/' in request.path %}active{% endif %}" href="{% url 'sales_return_list' %}" {% if '/commerce/returns/' in request.path %}aria-current="page"{% endif %}>Customer returns</a>
+      {% endif %}
+      {% if 'purchasing' in enabled_modules %}
+      <a class="nav-link {% if '/commerce/purchases/' in request.path and '/commerce/purchases/returns/' not in request.path and '/commerce/purchases/offers/' not in request.path %}active{% endif %}" href="{% url 'purchase_order_list' %}" {% if '/commerce/purchases/' in request.path and '/commerce/purchases/returns/' not in request.path and '/commerce/purchases/offers/' not in request.path %}aria-current="page"{% endif %}>Purchasing</a>
+      <a class="nav-link {% if '/commerce/purchases/offers/' in request.path %}active{% endif %}" href="{% url 'supplier_offer_list' %}" {% if '/commerce/purchases/offers/' in request.path %}aria-current="page"{% endif %}>Supplier offers</a>
+      <a class="nav-link {% if '/commerce/purchases/returns/' in request.path %}active{% endif %}" href="{% url 'supplier_return_list' %}" {% if '/commerce/purchases/returns/' in request.path %}aria-current="page"{% endif %}>Supplier returns</a>
+      {% endif %}
+      {% if 'communications' in enabled_modules %}<a class="nav-link {% if '/communications/' in request.path %}active{% endif %}" href="{% url 'communications_list' %}" {% if '/communications/' in request.path %}aria-current="page"{% endif %}>Communications</a>{% endif %}
+      {% if 'catalog' in enabled_modules or 'inventory' in enabled_modules %}<span class="nav-label">Stock operations</span>{% endif %}
+      {% if 'catalog' in enabled_modules %}
+      <a class="nav-link {% if '/catalog/products/' in request.path or '/catalog/search/' in request.path or '/catalog/categories/' in request.path or '/catalog/locations/' in request.path %}active{% endif %}" href="{% url 'product_list' %}" {% if '/catalog/products/' in request.path or '/catalog/search/' in request.path or '/catalog/categories/' in request.path or '/catalog/locations/' in request.path %}aria-current="page"{% endif %}>Inventory</a>
+      <a class="nav-link {% if '/catalog/search/' in request.path %}active{% endif %}" href="{% url 'product_search' %}" {% if '/catalog/search/' in request.path %}aria-current="page"{% endif %}>Product finder</a>
+      {% endif %}
+      {% if 'inventory' in enabled_modules %}
+      <a class="nav-link {% if '/inventory/stocktakes/' in request.path %}active{% endif %}" href="{% url 'stocktake_list' %}" {% if '/inventory/stocktakes/' in request.path %}aria-current="page"{% endif %}>Stocktaking</a>
+      <a class="nav-link {% if '/inventory/reorder/' in request.path %}active{% endif %}" href="{% url 'reorder_list' %}" {% if '/inventory/reorder/' in request.path %}aria-current="page"{% endif %}>Replenishment</a>
+      <a class="nav-link {% if request.path == '/inventory/' or '/inventory/new/' in request.path or '/inventory/availability/' in request.path %}active{% endif %}" href="{% url 'movement_list' %}" {% if request.path == '/inventory/' or '/inventory/new/' in request.path or '/inventory/availability/' in request.path %}aria-current="page"{% endif %}>Stock activity</a>
+      {% endif %}
+      {% if 'parties' in enabled_modules or 'reports' in enabled_modules or 'imports' in enabled_modules %}<span class="nav-label">People and insight</span>{% endif %}
+      {% if 'parties' in enabled_modules %}
+      <a class="nav-link {% if '/commerce/customers/' in request.path %}active{% endif %}" href="{% url 'customer_list' %}" {% if '/commerce/customers/' in request.path %}aria-current="page"{% endif %}>Customers</a>
+      <a class="nav-link {% if '/commerce/suppliers/' in request.path %}active{% endif %}" href="{% url 'supplier_list' %}" {% if '/commerce/suppliers/' in request.path %}aria-current="page"{% endif %}>Suppliers</a>
+      {% endif %}
+      {% if 'reports' in enabled_modules %}
+      <a class="nav-link {% if '/commerce/reports/' in request.path %}active{% endif %}" href="{% url 'operations_report' %}" {% if '/commerce/reports/' in request.path %}aria-current="page"{% endif %}>Reports</a>
+      {% endif %}
+      {% if 'imports' in enabled_modules %}<a class="nav-link {% if '/imports/' in request.path or '/commerce/customers/import/' in request.path or '/commerce/suppliers/import/' in request.path %}active{% endif %}" href="{% url 'import_upload' %}" {% if '/imports/' in request.path or '/commerce/customers/import/' in request.path or '/commerce/suppliers/import/' in request.path %}aria-current="page"{% endif %}>Import and export</a>{% endif %}
+      {% if active_membership.role == 'owner' or active_membership.role == 'admin' %}<span class="nav-label">Administration</span><a class="nav-link {% if '/organizations/members/' in request.path %}active{% endif %}" href="{% url 'member_list' %}" {% if '/organizations/members/' in request.path %}aria-current="page"{% endif %}>Team settings</a><a class="nav-link {% if '/organizations/modules/' in request.path %}active{% endif %}" href="{% url 'module_settings' %}" {% if '/organizations/modules/' in request.path %}aria-current="page"{% endif %}>Modules</a>{% endif %}
+    </nav>
+    {% else %}
+    <div class="sidebar-empty"><p>Set up a workspace to begin.</p><a href="{% url 'organization_create' %}">Create organization</a></div>
+    {% endif %}
+    <div class="sidebar-note">Functional workspace · SHA-LIA design handover pending</div>
+  </aside>
+  <div class="app-main">
+    <header class="utility-bar">
+      {% if active_membership %}
+      <form class="global-search" method="post" action="{% url 'workspace_search' %}" role="search">{% csrf_token %}
+        <label class="visually-hidden" for="workspace-search">Search products, customers, suppliers, and orders</label>
+        <span class="search-symbol" aria-hidden="true">⌕</span>
+        <input id="workspace-search" type="search" name="q" value="{% if request.resolver_match.url_name == 'workspace_search' %}{{ request.POST.q }}{% endif %}" maxlength="120" placeholder="Search products, customers, suppliers, orders…">
+        <button class="search-submit" type="submit">Search</button>
+      </form>
+      {% endif %}
+      <div class="utility-actions">
+        {% if active_membership %}
+          {% if organizations|length > 1 %}
+          <form method="post" action="{% url 'organization_switch' %}" class="org-switch">{% csrf_token %}<label class="visually-hidden" for="workspace-organization">Current organization</label><select id="workspace-organization" name="organization_id">{% for membership in organizations %}<option value="{{ membership.organization_id }}" {% if membership.organization_id == active_membership.organization_id %}selected{% endif %}>{{ membership.organization.name }}</option>{% endfor %}</select><button class="button secondary" type="submit">Switch</button></form>
+          {% else %}<span class="org-pill">{{ active_membership.organization.name }}</span>{% endif %}
+          {% if 'inventory' in enabled_modules %}<a class="alert-link" href="{% url 'reorder_list' %}" aria-label="Review replenishment and stock alerts" title="Replenishment and stock alerts"><svg aria-hidden="true" viewBox="0 0 24 24" focusable="false"><path d="M18 9a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"/></svg></a>{% endif %}
+        {% endif %}
+        <div class="account-menu"><span class="avatar" aria-hidden="true">{{ user.first_name|default:user.username|first|upper }}</span><div class="account-copy"><strong>{{ user.first_name|default:user.username }}</strong>{% if active_membership %}<small>{{ active_membership.get_role_display }}</small>{% endif %}</div><a href="{% url 'password_change' %}">Account</a><form method="post" action="{% url 'logout' %}">{% csrf_token %}<button class="link-button" type="submit">Sign out</button></form></div>
+      </div>
+    </header>
+{% else %}
+<header class="public-topbar"><a class="brand" href="{% url 'home' %}"><span class="brand-mark" aria-hidden="true">T</span><span class="brand-copy">TitanByte<small>StockSystem</small></span></a></header>
+{% endif %}
+<main id="main" class="page {% if user.is_authenticated %}app-page{% else %}public-page{% endif %}">
+  {% if messages %}<div class="messages">{% for message in messages %}<p class="message {{ message.tags }}" {% if 'error' in message.tags %}role="alert" aria-live="assertive"{% else %}role="status" aria-live="polite"{% endif %}>{{ message }}</p>{% endfor %}</div>{% endif %}
   {% block content %}{% endblock %}
 </main>
 <footer>StockSystem · Functional preview · SHA-LIA visual design integration pending</footer>
+{% if user.is_authenticated %}</div></div>{% endif %}
 </body>
 </html>

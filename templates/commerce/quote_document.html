@@ -10,7 +10,7 @@
   </header>
   <section class="document-meta" aria-label="Quote details">
     <div><strong>Business</strong><br>{{ quote.organization.name }}</div>
-    <div><strong>Prepared for</strong><br>{{ quote.customer.name }}{% if quote.customer.email %}<br>{{ quote.customer.email }}{% endif %}{% if quote.customer.phone %}<br>{{ quote.customer.phone }}{% endif %}</div>
+    <div><strong>Prepared for</strong><br>{% with quote.customer_name_snapshot|default:quote.customer.name as quote_customer_name %}{{ quote_customer_name }}{% if quote.contact_name_snapshot and quote.contact_name_snapshot != quote_customer_name %}<br>Attention: {{ quote.contact_name_snapshot }}{% endif %}{% endwith %}{% with quote.contact_email_snapshot|default:quote.customer.email as quote_email %}{% if quote_email %}<br>{{ quote_email }}{% endif %}{% endwith %}{% with quote.contact_phone_snapshot|default:quote.customer.phone as quote_phone %}{% if quote_phone %}<br>{{ quote_phone }}{% endif %}{% endwith %}</div>
     <div><strong>Created</strong><br>{{ quote.created_at|date:"j F Y, H:i" }}</div>
     <div><strong>Reference</strong><br>TitanByte quote #{{ quote.pk }}</div>
   </section>

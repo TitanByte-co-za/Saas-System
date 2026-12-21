@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-header"><div><p class="eyebrow">Draft purchase order migration</p><h1>Review import</h1><p>{{ batch.original_filename }} · {{ batch.created_at }}</p></div><a class="button" href="{% url 'purchase_order_import_upload' %}">New import</a></div>
+{% if batch.status == 'completed' %}<div class="notice notice-success">This batch is complete. {{ batch.documents|length }} draft purchase order(s) were created.</div>{% endif %}
+<section class="panel"><h2>Preview</h2><p>{{ batch.documents|length }} valid purchase order(s) · {{ batch.errors|length }} issue(s) · {{ batch.excluded_documents }} non-draft document(s) excluded</p>
+{% if batch.excluded_documents %}<div class="notice">Non-draft purchase orders are excluded automatically. Only complete draft orders with zero received quantities can be migrated.</div>{% endif %}
+{% if batch.errors %}<div class="notice notice-error"><strong>Resolve these issues by correcting the source export and uploading it again:</strong><ul>{% for error in batch.errors %}<li>{{ error }}</li>{% endfor %}</ul></div>{% endif %}
+{% if batch.documents %}{% for document in batch.documents %}<article class="panel"><h3>Source PO {{ document.source_record_id }}</h3><p><strong>Supplier:</strong> {{ document.party_name }} · <strong>Location:</strong> {{ document.location_name }} · <strong>Lines:</strong> {{ document.lines|length }}</p><div class="table-wrap"><table><thead><tr><th>Product code</th><th>Description</th><th>Quantity</th><th>Unit</th></tr></thead><tbody>{% for line in document.lines %}<tr><td>{{ line.product_code }}</td><td>{{ line.description }}</td><td>{{ line.quantity }}</td><td>{{ line.product_unit }}</td></tr>{% endfor %}</tbody></table></div></article>{% endfor %}{% endif %}
+{% if batch.status == 'preview' and not batch.errors and batch.documents %}<form method="post" action="{% url 'purchase_order_import_commit' batch.pk %}">{% csrf_token %}<button class="button button-primary" type="submit">Create draft purchase orders</button></form>{% endif %}</section>
+{% endblock %}

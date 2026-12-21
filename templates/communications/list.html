@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}Communications · TitanByte{% endblock %}
+{% block content %}
+<header class="page-heading">
+  <div><p class="eyebrow">CUSTOMER AND SUPPLIER WORKFLOWS</p><h1>Communications</h1><p class="muted">Draft, approve and record outbound email. No message is sent just because it was drafted or approved.</p></div>
+  {% if active_membership.role == 'owner' or active_membership.role == 'admin' or active_membership.role == 'manager' %}<a class="button" href="{% url 'communications_create' %}">New message</a>{% endif %}
+</header>
+<section class="panel">
+  <div class="table-scroll"><table><thead><tr><th>Recipient</th><th>Type</th><th>Subject</th><th>Status</th><th>Attempts</th><th>Created</th></tr></thead><tbody>
+    {% for item in messages_list %}<tr><td><a href="{% url 'communications_detail' item.pk %}">{{ item.recipient_name_snapshot }}</a><br><small>{{ item.recipient_email_snapshot }}</small></td><td>{{ item.get_kind_display }}</td><td>{{ item.subject }}</td><td>{{ item.get_status_display }}</td><td>{{ item.attempt_count }}</td><td>{{ item.created_at|date:"Y-m-d H:i" }}</td></tr>
+    {% empty %}<tr><td colspan="6">No messages have been drafted.</td></tr>{% endfor %}
+  </tbody></table></div>
+</section>
+<p class="muted">Approval records the operator's stated basis. It does not establish recipient consent or legal permission to contact. Sending stays disabled until an administrator configures an approved delivery path.</p>
+{% endblock %}

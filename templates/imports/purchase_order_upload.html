@@ -1,0 +1,7 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-header"><div><p class="eyebrow">Data portability</p><h1>Migrate draft purchase orders</h1><p>Import unreceived drafts from a TitanByte commercial purchase order export. Imported orders remain drafts and do not change stock or inbound quantities until approved.</p></div></div>
+{% if error %}<div class="notice notice-error" role="alert">{{ error }}</div>{% endif %}
+<section class="panel"><h2>Upload purchase order export</h2><p>Choose the current <strong>purchase-orders</strong> CSV export. Products, supplier and location must already exist in this workspace, and product units must match exactly.</p><form method="post" enctype="multipart/form-data">{% csrf_token %}<label for="id_file">Commercial purchase order CSV</label><input id="id_file" type="file" name="file" accept=".csv,text/csv" required><button class="button button-primary" type="submit">Preview migration</button></form></section>
+{% if batches %}<section class="panel"><h2>Recent migration batches</h2><ul>{% for batch in batches %}<li><a href="{% url 'purchase_order_import_detail' batch.pk %}">{{ batch.original_filename }}</a> · {{ batch.get_status_display }} · {{ batch.created_at }}</li>{% endfor %}</ul></section>{% endif %}
+{% endblock %}

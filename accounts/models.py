@@ -39,6 +39,10 @@ class Membership(models.Model):
         return f"{self.user} · {self.organization} ({self.role})"
 
 class LoginAttempt(models.Model):
+    class Kind(models.TextChoices):
+        LOGIN = "login", "Login"
+        PASSWORD_RESET = "password_reset", "Password reset"
+    kind=models.CharField(max_length=16,choices=Kind.choices,default=Kind.LOGIN)
     identifier_hash=models.CharField(max_length=64)
     ip_hash=models.CharField(max_length=64)
     attempted_at=models.DateTimeField(auto_now_add=True)
@@ -48,6 +52,35 @@ class LoginAttempt(models.Model):
             models.Index(fields=("ip_hash","attempted_at"),name="login_ip_recent_idx"),
             models.Index(fields=("attempted_at",),name="login_attempt_recent_idx"),
         ]
+
+class PasswordResetThrottle(models.Model):
+    key = models.CharField(max_length=64, primary_key=True)
+    window_started_at = models.DateTimeField()
+    attempts = models.PositiveSmallIntegerField(default=0)
+    updated_at = models.DateTimeField(auto_now=True, db_index=True)
+
+class SignupVerification(models.Model):
+    email = models.EmailField(max_length=150)
+    first_name = models.CharField(max_length=160)
+    organization_name = models.CharField(max_length=160)
+    password_hash = models.CharField(max_length=256, blank=True)
+    token_hash = models.CharField(max_length=64, unique=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField(db_index=True)
+    consumed_at = models.DateTimeField(null=True, blank=True)
+    class Meta:
+        indexes = [models.Index(fields=("email", "expires_at"), name="signup_verify_email_exp_idx")]
+
+class EmailChangeVerification(models.Model):
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="email_change_verifications")
+    email = models.EmailField(max_length=150)
+    token_hash = models.CharField(max_length=64, unique=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField(db_index=True)
+    consumed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        indexes = [models.Index(fields=("user", "expires_at"), name="email_change_user_exp_idx")]
 
 class OrganizationInvitation(models.Model):
     organization=models.ForeignKey(Organization,on_delete=models.CASCADE,related_name="invitations")

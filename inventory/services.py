@@ -6,6 +6,7 @@ from django.db.models import F, Sum, OuterRef, Subquery, DecimalField, Value
 from django.db.models.functions import Coalesce
 from accounts.models import Membership
 from catalog.models import Product, StockLocation
+from catalog.services import lock_products_for_quantity_history
 from .models import StockBalance, StockMovement, StockReservation, StockTransaction
 
 class StockError(Exception):
@@ -32,14 +33,15 @@ def _payload_fingerprint(kind, product, changes, reason):
     payload = {"kind": kind, "product": product.pk, "changes": normalized, "reason": reason.strip()}
     return hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode()).hexdigest()
 
-def apply_stock_transaction(*, organization, actor, product_id, kind, changes, reason, idempotency_key, expected_balances=None):
+def apply_stock_transaction(*, organization, actor, product_id, kind, changes, reason, idempotency_key, expected_balances=None, expected_unit=None):
     """Apply signed per-location deltas atomically; tenant scope is never client supplied."""
     roles = [Membership.Role.OWNER, Membership.Role.ADMIN, Membership.Role.MANAGER, Membership.Role.STAFF]
     if not Membership.objects.filter(organization=organization, user=actor, is_active=True, role__in=roles).exists():
         raise StockError("An active stock operator membership is required.")
-    product = Product.objects.filter(organization=organization, pk=product_id, is_archived=False).first()
-    if product is None:
-        raise StockError("Product is unavailable in this organization.")
+    try:
+        product_id=int(product_id)
+    except (TypeError,ValueError,OverflowError) as error:
+        raise StockError("Product is unavailable in this organization.") from error
     if not reason.strip():
         raise StockError("A reason is required for every stock transaction.")
     if len(changes) not in (1, 2):
@@ -66,9 +68,16 @@ def apply_stock_transaction(*, organization, actor, product_id, kind, changes, r
         raise StockError("Issued quantity must be negative.")
     if kind not in StockTransaction.Kind.values:
         raise StockError("Unknown stock transaction type.")
-    fingerprint = _payload_fingerprint(kind, product, normalized, reason)
+    fingerprint = None
     try:
         with transaction.atomic():
+            try:
+                product=lock_products_for_quantity_history(organization=organization,product_ids=(product_id,))[product_id]
+            except ValueError as error:
+                raise StockError("Product is unavailable in this organization.") from error
+            if expected_unit is not None and product.unit != expected_unit:
+                raise StockError("This form is out of date because the product's unit changed. Refresh the form and reselect the product before submitting.")
+            fingerprint = _payload_fingerprint(kind, product, normalized, reason)
             existing = StockTransaction.objects.filter(organization=organization, idempotency_key=idempotency_key).first()
             if existing:
                 if existing.request_fingerprint != fingerprint:
@@ -112,15 +121,24 @@ def apply_stock_transaction(*, organization, actor, product_id, kind, changes, r
 
 @transaction.atomic
 def set_stock_count(*, organization, actor, product_id, location_id, counted_quantity,
-                    expected_on_hand, reason, idempotency_key):
+                    expected_on_hand, reason, idempotency_key, expected_unit=None):
     """Reconcile one physical count against an explicitly observed balance."""
     roles=(Membership.Role.OWNER,Membership.Role.ADMIN,Membership.Role.MANAGER,Membership.Role.STAFF)
     if not Membership.objects.filter(organization=organization,user=actor,is_active=True,role__in=roles).exists():
         raise StockError("An active stock operator membership is required.")
-    product=Product.objects.filter(organization=organization,pk=product_id,is_archived=False).first()
+    try:
+        product_id=int(product_id)
+    except (TypeError,ValueError,OverflowError) as error:
+        raise StockError("Product or location is unavailable in this organization.") from error
     location=StockLocation.objects.filter(organization=organization,pk=location_id,is_active=True).first()
+    try:
+        product=lock_products_for_quantity_history(organization=organization,product_ids=(product_id,))[product_id]
+    except ValueError as error:
+        raise StockError("Product or location is unavailable in this organization.") from error
     if product is None or location is None:
         raise StockError("Product or location is unavailable in this organization.")
+    if expected_unit is not None and product.unit != expected_unit:
+        raise StockError("This form is out of date because the product's unit changed. Refresh the form and reselect the product before submitting.")
     if not reason.strip():
         raise StockError("A reason is required for every stock transaction.")
     try:
