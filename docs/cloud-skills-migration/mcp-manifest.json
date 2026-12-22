@@ -1,0 +1,7 @@
+{
+  "schema_version": 1,
+  "claimed_configured_servers": 8,
+  "observed_configured_servers": 0,
+  "servers": [],
+  "status": "No MCP declarations were supplied; codex mcp list --json reported zero configured servers."
+}

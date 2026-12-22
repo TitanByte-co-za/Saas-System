@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "claimed_enabled_plugin_entries": 17,
+  "observed_cli_installed_plugins": 0,
+  "observed_marketplaces": 0,
+  "discovery_error": "HTTP 451 Unavailable For Legal Reasons (no_biscuit_no_service)",
+  "plugins": [],
+  "status": "blocked: supplied files do not identify the 17 plugin entries or sources, and current remote marketplace discovery is unavailable.",
+  "candidate_plugin_bundles": [
+    {
+      "repository": "openai/plugins",
+      "plugin_directory": "cloudflare",
+      "requested_name": "cloudflare",
+      "commit": "84267b5457bcc380c35113b68caf6599099c31b5",
+      "embedded_skill_docs": 9,
+      "license_status": "root license absent; do not redistribute before per-plugin review"
+    },
+    {
+      "repository": "openai/plugins",
+      "plugin_directory": "google-drive",
+      "requested_name": "google-drive",
+      "commit": "84267b5457bcc380c35113b68caf6599099c31b5",
+      "embedded_skill_docs": 5,
+      "license_status": "root license absent; do not redistribute before per-plugin review"
+    },
+    {
+      "repository": "openai/plugins",
+      "plugin_directory": "supabase",
+      "requested_name": "supabase",
+      "commit": "84267b5457bcc380c35113b68caf6599099c31b5",
+      "embedded_skill_docs": 2,
+      "license_status": "root license absent; do not redistribute before per-plugin review"
+    }
+  ],
+  "candidate_note": "Public upstream candidates only; not verified members of the claimed 17 enabled plugins. Reconcile embedded skills to the export and review rights before installation."
+}

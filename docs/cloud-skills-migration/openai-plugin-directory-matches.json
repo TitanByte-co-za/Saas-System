@@ -1,0 +1,62 @@
+{
+  "repository": "openai/plugins",
+  "commit": "84267b5457bcc380c35113b68caf6599099c31b5",
+  "requested_name_match_count": 3,
+  "matches": [
+    {
+      "requested_name": "cloudflare",
+      "repository": "openai/plugins",
+      "immutable_commit": "84267b5457bcc380c35113b68caf6599099c31b5",
+      "plugin_path": "plugins/cloudflare",
+      "plugin_manifest_path": "plugins/cloudflare/.codex-plugin/plugin.json",
+      "plugin_manifest_exists": true,
+      "standalone_skill_md_paths": [
+        "plugins/cloudflare/skills/agents-sdk/SKILL.md",
+        "plugins/cloudflare/skills/building-ai-agent-on-cloudflare/SKILL.md",
+        "plugins/cloudflare/skills/building-mcp-server-on-cloudflare/SKILL.md",
+        "plugins/cloudflare/skills/cloudflare/SKILL.md",
+        "plugins/cloudflare/skills/durable-objects/SKILL.md",
+        "plugins/cloudflare/skills/sandbox-sdk/SKILL.md",
+        "plugins/cloudflare/skills/web-perf/SKILL.md",
+        "plugins/cloudflare/skills/workers-best-practices/SKILL.md",
+        "plugins/cloudflare/skills/wrangler/SKILL.md"
+      ],
+      "contains_standalone_skill_md": true,
+      "classification": "plugin_bundle_with_skill",
+      "license_evidence": "No root license file or SPDX license metadata observed; inspect plugin-specific notices before redistribution."
+    },
+    {
+      "requested_name": "google-drive",
+      "repository": "openai/plugins",
+      "immutable_commit": "84267b5457bcc380c35113b68caf6599099c31b5",
+      "plugin_path": "plugins/google-drive",
+      "plugin_manifest_path": "plugins/google-drive/.codex-plugin/plugin.json",
+      "plugin_manifest_exists": true,
+      "standalone_skill_md_paths": [
+        "plugins/google-drive/skills/google-docs/SKILL.md",
+        "plugins/google-drive/skills/google-drive-comments/SKILL.md",
+        "plugins/google-drive/skills/google-drive/SKILL.md",
+        "plugins/google-drive/skills/google-sheets/SKILL.md",
+        "plugins/google-drive/skills/google-slides/SKILL.md"
+      ],
+      "contains_standalone_skill_md": true,
+      "classification": "plugin_bundle_with_skill",
+      "license_evidence": "No root license file or SPDX license metadata observed; inspect plugin-specific notices before redistribution."
+    },
+    {
+      "requested_name": "supabase",
+      "repository": "openai/plugins",
+      "immutable_commit": "84267b5457bcc380c35113b68caf6599099c31b5",
+      "plugin_path": "plugins/supabase",
+      "plugin_manifest_path": "plugins/supabase/.codex-plugin/plugin.json",
+      "plugin_manifest_exists": true,
+      "standalone_skill_md_paths": [
+        "plugins/supabase/skills/supabase-postgres-best-practices/SKILL.md",
+        "plugins/supabase/skills/supabase/SKILL.md"
+      ],
+      "contains_standalone_skill_md": true,
+      "classification": "plugin_bundle_with_skill",
+      "license_evidence": "No root license file or SPDX license metadata observed; inspect plugin-specific notices before redistribution."
+    }
+  ]
+}
